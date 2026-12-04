@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">VendOS Editor</string>
+    <string name="app_tagline">Standalone H3VR2 Save Editor &amp; Raid Backup Vault</string>
+    <string name="nav_economy">Economy</string>
+    <string name="nav_unlocks">HUB &amp; Unlocks</string>
+    <string name="nav_inspector">Inspector</string>
+    <string name="nav_backups">Backups</string>
+    <string name="action_select_folder">Link SaveData Folder</string>
+    <string name="action_open_single_file">Open Single .json.gz File</string>
+    <string name="action_save_changes">Save to Headset</string>
+    <string name="action_revert_changes">Revert</string>
+    <string name="action_snapshot_now">Snapshot Before Raid</string>
+    <string name="action_quest_guide">Quest Path Guide</string>
+    <string name="action_change_folder">Change Folder</string>
+    <string name="action_reload">Reload Files</string>
+    <string name="action_unlock_all">Unlock All</string>
+    <string name="action_max_all">Max All</string>
+    <string name="action_add_entry">Add Entry</string>
+    <string name="action_restore">Restore</string>
+    <string name="action_export_zip">Export ZIP</string>
+    <string name="action_import_zip">Import ZIP</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="action_apply">Apply</string>
+    <string name="action_close">Close</string>
+    <string name="quest_save_path">Android/data/com.rustltd.h3vr2/files/SaveData/</string>
+    <string name="cd_banner_art">VendOS facility workbench terminal illustration</string>
+    <string name="cd_reload_files">Reload save files from storage</string>
+    <string name="cd_change_folder">Link a different save folder</string>
+    <string name="cd_theme_toggle">Toggle dark and light theme</string>
+    <string name="cd_help_guide">Open Meta Quest save directory guide</string>
+    <string name="cd_back_to_files">Back to save file list</string>
+    <string name="cd_clear_search">Clear search query</string>
+    <string name="cd_delete_item">Delete item</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "VendOS Editor",
+  "description": "Standalone on-headset save editor and backup vault for H3VR2 (.json.gz) profiles on Meta Quest and Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -82,9 +82,71 @@ class H3vrShizukuFileService : IH3vrFileService.Stub {
             FileOutputStream(file, append).use { fos ->
                 fos.write(bytes)
                 fos.flush()
+                runCatching { fos.fd.sync() }
             }
             true
         }.getOrDefault(false)
+    }
+
+    override fun stageWriteChunk(stageId: String, data: ByteArray?, append: Boolean): Boolean {
+        if (!STAGE_ID_REGEX.matches(stageId)) return false
+        val bytes = data ?: ByteArray(0)
+        return runCatching {
+            val staged = File(STAGE_DIR, "vendos_stage_$stageId.tmp")
+            staged.parentFile?.mkdirs()
+            FileOutputStream(staged, append).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun commitStagedFile(
+        stageId: String,
+        targetPath: String,
+        expectedSize: Long,
+        requireGzip: Boolean
+    ): String {
+        if (!STAGE_ID_REGEX.matches(stageId)) return "ERR: Invalid staging identifier."
+        val staged = File(STAGE_DIR, "vendos_stage_$stageId.tmp")
+        return try {
+            if (!staged.isFile) {
+                return "ERR: Staged save file missing."
+            }
+            val actualStagedSize = staged.length()
+            if (actualStagedSize != expectedSize) {
+                return "ERR: Staged byte count mismatch ($actualStagedSize vs expected $expectedSize)."
+            }
+            val payload = staged.readBytes()
+            if (payload.size.toLong() != expectedSize) {
+                return "ERR: Incomplete read of staged save file."
+            }
+            if (requireGzip) {
+                if (payload.size < 18 || payload[0] != 0x1F.toByte() || payload[1] != 0x8B.toByte()) {
+                    return "ERR: Refused write — invalid GZIP header in staged save."
+                }
+            }
+            val target = File(targetPath)
+            target.parentFile?.mkdirs()
+            // Overwrite the existing inode in one complete write + fsync so FUSE ownership is preserved
+            // and no stray .tmp files are ever created inside H3VR2's SaveData directory.
+            FileOutputStream(target, false).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            val finalSize = target.length()
+            if (finalSize != expectedSize) {
+                return "ERR: Post-write size verification failed ($finalSize vs expected $expectedSize)."
+            }
+            makeWorldReadWrite(targetPath)
+            "OK"
+        } catch (e: Exception) {
+            "ERR: ${e.message ?: "Atomic save commit failed"}"
+        } finally {
+            runCatching { staged.delete() }
+        }
     }
 
     override fun ensureParentDirs(filePath: String): Boolean {
@@ -154,6 +216,8 @@ class H3vrShizukuFileService : IH3vrFileService.Stub {
     }
 
     companion object {
+        private const val STAGE_DIR = "/data/local/tmp"
+        private val STAGE_ID_REGEX = Regex("^[a-zA-Z0-9_]+$")
         private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9_]+(\\.[a-zA-Z0-9_]+)+$")
     }
 }

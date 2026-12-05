@@ -352,6 +352,7 @@ object H3vrSaveInspector {
      * must NEVER be auto-mutated by Economy / Unlock All / Max Resources.
      */
     fun isProtectedRuntimeOrStatsFile(relativePath: String): Boolean {
+        if (relativePath.startsWith("../")) return true
         return fileBaseNameLower(relativePath) in protectedRuntimeFileBaseNames
     }
 

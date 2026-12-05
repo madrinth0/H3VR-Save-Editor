@@ -36,15 +36,20 @@ object H3vrCatalog {
 
     private const val FACILITY_FLAG_PREFIX = "extref://footlong.base/FacilityFlag/"
     private const val FOOTLONG_PREFIX = "extref://footlong.base/"
+    const val MAX_SAFE_INT32 = 2_000_000_000L
 
-    /** Exact HUB Store / Ally upgrade flags in `Flags.json.gz -> Data.Flags`. */
+    /**
+     * Verified-format HUB Store / Ally flags in `Flags.json.gz -> Data.Flags`.
+     * Strictly uses H3VR2's real `FacilityFlag/BaseUpgrade/Store<A-E>` schema plus
+     * `DefaultCosmeticsGranted` (no unverified guessed extref paths that can crash profile loading).
+     */
     val REAL_STORE_FLAGS: List<Pair<String, Long>> = listOf(
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreA" to 1L,
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreB" to 1L,
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreC" to 1L,
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreD" to 1L,
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreE" to 1L,
-        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreF" to 1L
+        "${FACILITY_FLAG_PREFIX}DefaultCosmeticsGranted" to 1L
     )
 
     private val HUB_ALLY_CANONICAL_NAMES = listOf(
@@ -54,51 +59,6 @@ object H3vrCatalog {
         "CannedMeat",
         "HoardingMeat"
     )
-
-    /**
-     * Hub Ally / Merchant rescue & unlock flags in `Flags.json.gz -> Data.Flags`.
-     * Covers Rust Ltd.'s FacilityFlag naming conventions (`BaseUpgrade/<Name>`, `<Type>Unlock_<Name>`,
-     * `Rescued_<Name>`, `Ally/<Name>`, `NPC/<Name>`, `Store/<Name>`, `StoreUnlock_StoreHub_*`, etc.)
-     * so rescuing Fashion Meat and all Hub Allies registers cleanly even when `BaseUpgrade/StoreB` alone
-     * only unlocks the store upgrade tier.
-     */
-    val REAL_HUB_ALLY_RESCUE_FLAGS: List<Pair<String, Long>> = buildList {
-        for (ally in HUB_ALLY_CANONICAL_NAMES) {
-            add("${FACILITY_FLAG_PREFIX}AllyUnlock_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}StoreUnlock_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}NPCUnlock_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}MerchantUnlock_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}VendorUnlock_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}HubUnlock_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}Unlock_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}Rescued_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}Rescue_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}HubAlly/$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}Ally/$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}NPC/$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}Store/$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/Store_$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}$ally" to 1L)
-            add("${FACILITY_FLAG_PREFIX}${ally}Unlocked" to 1L)
-            add("${FACILITY_FLAG_PREFIX}${ally}Rescued" to 1L)
-        }
-        // StoreHub indexed patterns matching `Stores.json.gz -> Store/StoreHub_4_FestiveMeat`
-        val storeHubSlots = listOf(
-            "StoreHub_0_StarterMeat",
-            "StoreHub_1_StarterMeat",
-            "StoreHub_1_FashionMeat",
-            "StoreHub_2_FashionMeat",
-            "StoreHub_2_PocketMeat",
-            "StoreHub_3_PocketMeat",
-            "StoreHub_3_HoardingMeat",
-            "StoreHub_4_FestiveMeat"
-        )
-        for (slot in storeHubSlots) {
-            add("${FACILITY_FLAG_PREFIX}StoreUnlock_$slot" to 1L)
-            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/$slot" to 1L)
-        }
-    }
 
     /** Exact HUB Ally work-order group keys in `WorkOrders.json.gz -> Data.UnlockedWorkOrderGroups`. */
     val REAL_WORK_ORDER_GROUPS: List<String> = listOf(
@@ -110,52 +70,91 @@ object H3vrCatalog {
         "${FOOTLONG_PREFIX}ID_HoardingMeat"
     )
 
-    /** Real numbered Facility / Bunker Freeplay level unlock keys in `Flags.json.gz -> Data.Flags`. */
+    /** Clean numbered Facility / Bunker Freeplay level unlock keys in `Flags.json.gz -> Data.Flags`. */
     val REAL_FREEPLAY_LEVEL_FLAGS: List<String> = listOf(
-        // Floor 1 — Upper Reach
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_UpperReach",
-        // Floor 1 Alt (B1-A) — Infected Reach / Infected Upper Reach (Slot 2 between Upper Reach & Offices)
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1A_InfectedReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1A_InfectedUpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1A_UpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1A_Infected",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_A_InfectedReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_A_InfectedUpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_A_UpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_InfectedReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_InfectedUpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_UpperReachInfected",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_UpperReach_Infected",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_Infected",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1a_InfectedReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1a_InfectedUpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1Alt_UpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_Alt_UpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1B_InfectedReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1B_InfectedUpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_B1A_InfectedReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_B1A_InfectedUpperReach",
-        // Floor 2 — Offices
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Offices",
-        // Floor 3 — Warehouses
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Warehouses",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Warehouse",
-        // Floor 4 — Habs
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_4_Habs",
-        // Floor 5 — Stilts
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_5_Stilts",
-        // Future Floor 6 — Bridge
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_6_Bridge"
     )
 
-    /** Invalid level keys injected by an earlier prototype that copied `_2_` onto non-Floor-2 levels. */
-    val LEGACY_BOGUS_FLAG_KEYS: Set<String> = setOf(
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_UpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Warehouses",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Hubs",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Stilts",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Bridge"
-    )
+    /**
+     * Invalid / unverified legacy keys injected by earlier builds (old `_2_` typos, duplicate `1A`
+     * variants, and speculative nested extref paths) that are automatically stripped during sanitize
+     * or unlock actions so `Flags.json.gz` stays clean and never breaks H3VR2's profile loader.
+     */
+    val LEGACY_BOGUS_FLAG_KEYS: Set<String> = buildSet {
+        // Old `_2_` level typos & redundant variants
+        add("${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_UpperReach")
+        add("${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Warehouses")
+        add("${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Hubs")
+        add("${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Stilts")
+        add("${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Bridge")
+        add("${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Warehouse")
+        add("${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreF")
+        add("${FACILITY_FLAG_PREFIX}BaseUpgrade/RecycleEfficiency")
+        // Speculative 1A / B1-A level duplicates from earlier build
+        for (suffix in listOf(
+            "LevelUnlock_Bunker_1A_InfectedReach",
+            "LevelUnlock_Bunker_1A_InfectedUpperReach",
+            "LevelUnlock_Bunker_1A_UpperReach",
+            "LevelUnlock_Bunker_1A_Infected",
+            "LevelUnlock_Bunker_1_A_InfectedReach",
+            "LevelUnlock_Bunker_1_A_InfectedUpperReach",
+            "LevelUnlock_Bunker_1_A_UpperReach",
+            "LevelUnlock_Bunker_1_InfectedReach",
+            "LevelUnlock_Bunker_1_InfectedUpperReach",
+            "LevelUnlock_Bunker_1_UpperReachInfected",
+            "LevelUnlock_Bunker_1_UpperReach_Infected",
+            "LevelUnlock_Bunker_1_Infected",
+            "LevelUnlock_Bunker_1a_InfectedReach",
+            "LevelUnlock_Bunker_1a_InfectedUpperReach",
+            "LevelUnlock_Bunker_1Alt_UpperReach",
+            "LevelUnlock_Bunker_1_Alt_UpperReach",
+            "LevelUnlock_Bunker_1B_InfectedReach",
+            "LevelUnlock_Bunker_1B_InfectedUpperReach",
+            "LevelUnlock_Bunker_B1A_InfectedReach",
+            "LevelUnlock_Bunker_B1A_InfectedUpperReach"
+        )) {
+            add("${FACILITY_FLAG_PREFIX}$suffix")
+        }
+        // Speculative ally/NPC extref spam keys from earlier build
+        for (ally in HUB_ALLY_CANONICAL_NAMES) {
+            add("${FACILITY_FLAG_PREFIX}AllyUnlock_$ally")
+            add("${FACILITY_FLAG_PREFIX}StoreUnlock_$ally")
+            add("${FACILITY_FLAG_PREFIX}NPCUnlock_$ally")
+            add("${FACILITY_FLAG_PREFIX}MerchantUnlock_$ally")
+            add("${FACILITY_FLAG_PREFIX}VendorUnlock_$ally")
+            add("${FACILITY_FLAG_PREFIX}HubUnlock_$ally")
+            add("${FACILITY_FLAG_PREFIX}Unlock_$ally")
+            add("${FACILITY_FLAG_PREFIX}Rescued_$ally")
+            add("${FACILITY_FLAG_PREFIX}Rescue_$ally")
+            add("${FACILITY_FLAG_PREFIX}HubAlly/$ally")
+            add("${FACILITY_FLAG_PREFIX}Ally/$ally")
+            add("${FACILITY_FLAG_PREFIX}NPC/$ally")
+            add("${FACILITY_FLAG_PREFIX}Store/$ally")
+            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/$ally")
+            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/Store_$ally")
+            add("${FACILITY_FLAG_PREFIX}$ally")
+            add("${FACILITY_FLAG_PREFIX}${ally}Unlocked")
+            add("${FACILITY_FLAG_PREFIX}${ally}Rescued")
+        }
+        for (slot in listOf(
+            "StoreHub_0_StarterMeat",
+            "StoreHub_1_StarterMeat",
+            "StoreHub_1_FashionMeat",
+            "StoreHub_2_FashionMeat",
+            "StoreHub_2_PocketMeat",
+            "StoreHub_3_PocketMeat",
+            "StoreHub_3_HoardingMeat",
+            "StoreHub_4_FestiveMeat"
+        )) {
+            add("${FACILITY_FLAG_PREFIX}StoreUnlock_$slot")
+            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/$slot")
+        }
+    }
 
     /** Exact UPGRADR Economy upgrade flags in `Flags.json.gz -> Data.Flags`. */
     val REAL_UPGRADR_FLAGS: List<Pair<String, Long>> = listOf(
@@ -164,8 +163,7 @@ object H3vrCatalog {
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/MeatCapacity" to 10L,
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/MustardCapacity" to 10L,
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/MetalCapacity" to 10L,
-        "${FACILITY_FLAG_PREFIX}BaseUpgrade/RecyclerEfficiency" to 10L,
-        "${FACILITY_FLAG_PREFIX}BaseUpgrade/RecycleEfficiency" to 10L
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/RecyclerEfficiency" to 10L
     )
 
     val HUB_ALLIES: List<CatalogEntry> = listOf(
@@ -234,7 +232,11 @@ object H3vrCatalog {
                         var injected = 0
                         var upgraded = 0
                         var cleaned = 0
-                        for ((flagKey, desired) in REAL_STORE_FLAGS + REAL_HUB_ALLY_RESCUE_FLAGS) {
+                        // Strip any speculative/legacy bogus extref keys first so Flags.json.gz stays clean
+                        for (bogus in LEGACY_BOGUS_FLAG_KEYS) {
+                            if (entries.remove(bogus) != null) cleaned++
+                        }
+                        for ((flagKey, desired) in REAL_STORE_FLAGS) {
                             val existing = entries[flagKey] as? JsonNode.Num
                             val existingLong = existing?.asLongOrNull()
                             when {
@@ -463,13 +465,15 @@ object H3vrCatalog {
     }
 
     /**
-     * Counts corrupted values left over from older heuristic builds across the user's save files:
-     * - `Flags.json.gz`: bogus `LevelUnlock_Bunker_2_<Name>` keys, `LevelUnlock_<Name>` > 1 (e.g. 999999),
-     *   `DefaultCosmeticsGranted` > 1, `BaseUpgrade/Store<X>` > 10
-     * - `WorkOrders.json.gz`: `UnlockedWorkOrderGroups` > 1 (e.g. 999999),
-     *   `ObjectiveProgress` / `ObjectiveProgressTarget` >= 99999
+     * Counts corrupted or risky values across H3VR2 save files (including values that can trigger
+     * H3VR2's "STATS TEXT" Profile Select loader crash):
+     * - `Economy.json.gz` / `Experience.json.gz`: negative or > Int32-safe (`2,000,000,000`) values
+     * - `Flags.json.gz`: legacy bogus/speculative extref keys, `LevelUnlock_*` > 1,
+     *   `DefaultCosmeticsGranted` > 1, `BaseUpgrade/Store*` > 10, negative or >= 99,999 values
+     * - `WorkOrders.json.gz`: `UnlockedWorkOrderGroups` < 0 or > 1,
+     *   `ObjectiveProgress` / `ObjectiveProgressTarget` < 0 or >= 99,999
      * - `Inventory.json.gz`: firearm `MaxReachedHammerPos` > 1.0 (e.g. 10.0)
-     * - `FacilityRunHistory.json.gz`: `depthLevel` or `score` >= 99999
+     * - `FacilityRunHistory.json.gz`: `depthLevel` or `score` < 0 or >= 99,999
      */
     fun countCorruptedValues(files: List<LoadedSaveFile>): Int {
         var count = 0
@@ -477,6 +481,20 @@ object H3vrCatalog {
             val base = H3vrSaveInspector.fileBaseNameLower(file.relativePath)
             val data = (file.root as? JsonNode.Obj)?.entries?.get("Data") as? JsonNode.Obj ?: continue
             when (base) {
+                "economy" -> {
+                    for (k in listOf("Money", "Meat", "Metal", "Mustard")) {
+                        val num = data.entries[k] as? JsonNode.Num ?: continue
+                        val lv = num.asLongOrNull()
+                        if (lv == null || lv < 0L || lv > MAX_SAFE_INT32) count++
+                    }
+                }
+                "experience" -> {
+                    val num = data.entries["Experience"] as? JsonNode.Num
+                    if (num != null) {
+                        val lv = num.asLongOrNull()
+                        if (lv == null || lv < 0L || lv > MAX_SAFE_INT32) count++
+                    }
+                }
                 "flags" -> {
                     val flags = data.entries["Flags"] as? JsonNode.Obj ?: continue
                     for ((k, v) in flags.entries) {
@@ -484,7 +502,12 @@ object H3vrCatalog {
                             count++
                             continue
                         }
-                        val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
+                        val num = v as? JsonNode.Num ?: continue
+                        val lv = num.asLongOrNull()
+                        if (lv == null || lv < 0L || lv > MAX_SAFE_INT32) {
+                            count++
+                            continue
+                        }
                         val kl = k.lowercase(Locale.US)
                         if (kl.contains("levelunlock_") && lv > 1L) count++
                         else if (kl.contains("defaultcosmeticsgranted") && lv > 1L) count++
@@ -496,15 +519,17 @@ object H3vrCatalog {
                     val groups = data.entries["UnlockedWorkOrderGroups"] as? JsonNode.Obj
                     if (groups != null) {
                         for ((_, v) in groups.entries) {
-                            val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
-                            if (lv > 1L) count++
+                            val num = v as? JsonNode.Num ?: continue
+                            val lv = num.asLongOrNull()
+                            if (lv == null || lv < 0L || lv > 1L) count++
                         }
                     }
                     for (mapKey in listOf("ObjectiveProgress", "ObjectiveProgressTarget")) {
                         val obj = data.entries[mapKey] as? JsonNode.Obj ?: continue
                         for ((_, v) in obj.entries) {
-                            val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
-                            if (lv >= 99_999L) count++
+                            val num = v as? JsonNode.Num ?: continue
+                            val lv = num.asLongOrNull()
+                            if (lv == null || lv < 0L || lv >= 99_999L) count++
                         }
                     }
                 }
@@ -517,8 +542,8 @@ object H3vrCatalog {
                         val runObj = item as? JsonNode.Obj ?: continue
                         val dl = (runObj.entries["depthLevel"] as? JsonNode.Num)?.asLongOrNull()
                         val sc = (runObj.entries["score"] as? JsonNode.Num)?.asLongOrNull()
-                        if (dl != null && dl >= 99_999L) count++
-                        if (sc != null && sc >= 99_999L) count++
+                        if (dl != null && (dl < 0L || dl >= 99_999L)) count++
+                        if (sc != null && (sc < 0L || sc >= 99_999L)) count++
                     }
                 }
             }
@@ -527,8 +552,9 @@ object H3vrCatalog {
     }
 
     /**
-     * Cleans corrupted values across `Flags.json.gz`, `WorkOrders.json.gz`, `Inventory.json.gz`,
-     * and `FacilityRunHistory.json.gz` without touching player progress or VR settings.
+     * Cleans corrupted values across `Economy.json.gz`, `Experience.json.gz`, `Flags.json.gz`,
+     * `WorkOrders.json.gz`, `Inventory.json.gz`, and `FacilityRunHistory.json.gz` without touching
+     * player progress or VR settings.
      */
     fun sanitizeCorruptedSaveValues(files: List<LoadedSaveFile>): CatalogMutationResult {
         var cleanedTotal = 0
@@ -538,6 +564,53 @@ object H3vrCatalog {
             val dataObj = rootObj.entries["Data"] as? JsonNode.Obj ?: return@map file
 
             when (base) {
+                "economy" -> {
+                    var fileCleaned = 0
+                    val nextData = LinkedHashMap(dataObj.entries)
+                    for (k in listOf("Money", "Meat", "Metal", "Mustard")) {
+                        val num = nextData[k] as? JsonNode.Num ?: continue
+                        val lv = num.asLongOrNull()
+                        when {
+                            lv == null || lv > MAX_SAFE_INT32 -> {
+                                nextData[k] = JsonNode.Num.ofLong(999_999L)
+                                fileCleaned++
+                            }
+                            lv < 0L -> {
+                                nextData[k] = JsonNode.Num.ofLong(0L)
+                                fileCleaned++
+                            }
+                        }
+                    }
+                    if (fileCleaned > 0) {
+                        cleanedTotal += fileCleaned
+                        val nextRoot = LinkedHashMap(rootObj.entries)
+                        nextRoot["Data"] = JsonNode.Obj(nextData)
+                        file.copy(root = JsonNode.Obj(nextRoot), isDirty = true)
+                    } else {
+                        file
+                    }
+                }
+
+                "experience" -> {
+                    val num = dataObj.entries["Experience"] as? JsonNode.Num ?: return@map file
+                    val lv = num.asLongOrNull()
+                    val replacement = when {
+                        lv == null || lv > MAX_SAFE_INT32 -> 999_999L
+                        lv < 0L -> 0L
+                        else -> null
+                    }
+                    if (replacement != null) {
+                        cleanedTotal++
+                        val nextData = LinkedHashMap(dataObj.entries)
+                        nextData["Experience"] = JsonNode.Num.ofLong(replacement)
+                        val nextRoot = LinkedHashMap(rootObj.entries)
+                        nextRoot["Data"] = JsonNode.Obj(nextData)
+                        file.copy(root = JsonNode.Obj(nextRoot), isDirty = true)
+                    } else {
+                        file
+                    }
+                }
+
                 "flags" -> {
                     val res = mutateFlagsMap(file) { entries ->
                         var cleaned = 0
@@ -545,9 +618,14 @@ object H3vrCatalog {
                             if (entries.remove(bogus) != null) cleaned++
                         }
                         for (k in entries.keys.toList()) {
-                            val lv = (entries[k] as? JsonNode.Num)?.asLongOrNull() ?: continue
+                            val num = entries[k] as? JsonNode.Num ?: continue
+                            val lv = num.asLongOrNull()
                             val kl = k.lowercase(Locale.US)
                             when {
+                                lv == null || lv < 0L || lv > MAX_SAFE_INT32 -> {
+                                    entries[k] = JsonNode.Num.ofLong(1L)
+                                    cleaned++
+                                }
                                 kl.contains("levelunlock_") && lv > 1L -> {
                                     entries[k] = JsonNode.Num.ofLong(1L)
                                     cleaned++
@@ -580,8 +658,9 @@ object H3vrCatalog {
                         val nextGroups = LinkedHashMap(groups.entries)
                         var changed = false
                         for ((k, v) in groups.entries) {
-                            val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
-                            if (lv > 1L) {
+                            val num = v as? JsonNode.Num ?: continue
+                            val lv = num.asLongOrNull()
+                            if (lv == null || lv < 0L || lv > 1L) {
                                 nextGroups[k] = JsonNode.Num.ofLong(1L)
                                 fileCleaned++
                                 changed = true
@@ -595,8 +674,9 @@ object H3vrCatalog {
                             val nextMap = LinkedHashMap(mapObj.entries)
                             var changed = false
                             for ((k, v) in mapObj.entries) {
-                                val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
-                                if (lv >= 99_999L) {
+                                val num = v as? JsonNode.Num ?: continue
+                                val lv = num.asLongOrNull()
+                                if (lv == null || lv < 0L || lv >= 99_999L) {
                                     nextMap[k] = JsonNode.Num.ofLong(1L)
                                     fileCleaned++
                                     changed = true
@@ -635,13 +715,13 @@ object H3vrCatalog {
                         val nextRun = LinkedHashMap(runObj.entries)
                         var changed = false
                         val dl = (runObj.entries["depthLevel"] as? JsonNode.Num)?.asLongOrNull()
-                        if (dl != null && dl >= 99_999L) {
+                        if (dl != null && (dl < 0L || dl >= 99_999L)) {
                             nextRun["depthLevel"] = JsonNode.Num.ofLong(1L)
                             fileCleaned++
                             changed = true
                         }
                         val sc = (runObj.entries["score"] as? JsonNode.Num)?.asLongOrNull()
-                        if (sc != null && sc >= 99_999L) {
+                        if (sc != null && (sc < 0L || sc >= 99_999L)) {
                             nextRun["score"] = JsonNode.Num.ofLong(1000L)
                             fileCleaned++
                             changed = true

@@ -254,16 +254,26 @@ fun NumericFieldCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
+            var wasClamped by remember(field.id) { mutableStateOf(false) }
+
             OutlinedTextField(
                 value = draftText,
                 onValueChange = { raw ->
                     draftText = raw
-                    raw.toDoubleOrNull()?.let { parsed ->
-                        onValueChange(parsed)
+                    val parsed = raw.toDoubleOrNull()
+                    if (parsed != null && parsed.isFinite()) {
+                        val clamped = parsed.coerceIn(0.0, 2_000_000_000.0)
+                        wasClamped = parsed > 2_000_000_000.0 || parsed < 0.0
+                        onValueChange(clamped)
                     }
                 },
                 singleLine = true,
                 label = { Text("Exact value") },
+                supportingText = if (wasClamped) {
+                    { Text("Capped at 2,000,000,000 to stay safe for H3VR2 32-bit saves") }
+                } else {
+                    null
+                },
                 keyboardOptions = KeyboardOptions(
                     keyboardType = if (field.isIntegral) KeyboardType.Number else KeyboardType.Decimal
                 ),
@@ -279,7 +289,10 @@ fun NumericFieldCard(
             ) {
                 listOf(100L, 1_000L, 10_000L, 100_000L).forEach { delta ->
                     AssistChip(
-                        onClick = { onValueChange((field.value + delta).coerceAtLeast(0.0)) },
+                        onClick = {
+                            wasClamped = false
+                            onValueChange((field.value + delta).coerceIn(0.0, 2_000_000_000.0))
+                        },
                         label = {
                             Text(
                                 text = "+${formatCompactDelta(delta)}",

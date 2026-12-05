@@ -585,12 +585,14 @@ class SafSaveRepository(
             compressAsGzip = file.isGzipped,
             pretty = file.originalPrettyPrinted
         )
-        writeBytes(uri, encoded)
+        // Verify complete GZIP + JSON round-trip integrity BEFORE touching the file on disk
+        GzipJsonCodec.decode(encoded)
+        writeBytes(uri, encoded, requireGzip = file.isGzipped)
         encoded.size
     }
 
     suspend fun exportBytes(destinationUri: Uri, bytes: ByteArray) = withContext(Dispatchers.IO) {
-        writeBytes(destinationUri, bytes)
+        writeBytes(destinationUri, bytes, requireGzip = false)
     }
 
     suspend fun readBytes(uri: Uri): ByteArray = withContext(Dispatchers.IO) {
@@ -605,20 +607,33 @@ class SafSaveRepository(
             ?: throw IOException("Unable to open input stream for $uri")
     }
 
-    suspend fun writeBytes(uri: Uri, bytes: ByteArray) = withContext(Dispatchers.IO) {
+    suspend fun writeBytes(
+        uri: Uri,
+        bytes: ByteArray,
+        requireGzip: Boolean = false
+    ) = withContext(Dispatchers.IO) {
         if (uri.scheme == SCHEME_SHIZUKU) {
-            shizukuBridge.writeFileBytes(extractShizukuPath(uri.toString()), bytes)
+            shizukuBridge.writeFileBytes(extractShizukuPath(uri.toString()), bytes, requireGzip = requireGzip)
             return@withContext
         }
         if (uri.scheme == "file") {
             val file = uri.path?.let { File(it) } ?: throw IOException("Invalid file path: $uri")
             file.parentFile?.mkdirs()
-            file.writeBytes(bytes)
+            java.io.FileOutputStream(file, false).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (file.length() != bytes.size.toLong()) {
+                throw IOException("Write verification failed for ${file.name} (${file.length()} vs ${bytes.size} bytes)")
+            }
             return@withContext
         }
-        val stream = runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull()
-            ?: resolver.openOutputStream(uri, "w")
-            ?: throw IOException("Unable to open output stream for $uri (read-only permissions?)")
+        // Only use truncating modes ("rwt" / "wt") on SAF URIs — non-truncating "w" leaves
+        // trailing bytes whenever a .json.gz archive shrinks and corrupts GZIP decompression!
+        val stream = runCatching { resolver.openOutputStream(uri, "rwt") }.getOrNull()
+            ?: runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull()
+            ?: throw IOException("Storage provider rejected safe truncating write for $uri. Connect via Shizuku for reliable Quest saves.")
         stream.use { out ->
             out.write(bytes)
             out.flush()

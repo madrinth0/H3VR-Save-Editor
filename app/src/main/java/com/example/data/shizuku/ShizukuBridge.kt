@@ -232,26 +232,35 @@ class ShizukuBridge(private val context: Context) {
         out.toByteArray()
     }
 
-    suspend fun writeFileBytes(path: String, bytes: ByteArray) = withContext(Dispatchers.IO) {
+    suspend fun writeFileBytes(
+        path: String,
+        bytes: ByteArray,
+        requireGzip: Boolean = false
+    ) = withContext(Dispatchers.IO) {
         val svc = ensureConnected() ?: throw IOException("Shizuku service is not connected.")
         if (!svc.ensureParentDirs(path)) {
             throw IOException("Could not create parent folders via Shizuku for $path")
         }
+        val stageId = "${System.currentTimeMillis()}_${path.hashCode().toUInt().toString(16)}"
         if (bytes.isEmpty()) {
-            if (!svc.writeFileChunk(path, ByteArray(0), false)) {
-                throw IOException("Failed writing empty file via Shizuku: $path")
+            if (!svc.stageWriteChunk(stageId, ByteArray(0), false)) {
+                throw IOException("Failed staging empty file via Shizuku: $path")
             }
         } else {
             var offset = 0
             while (offset < bytes.size) {
                 val end = minOf(offset + CHUNK_SIZE_BYTES, bytes.size)
                 val slice = bytes.copyOfRange(offset, end)
-                val ok = svc.writeFileChunk(path, slice, offset > 0)
-                if (!ok) throw IOException("Failed writing chunk at $offset for $path")
+                val ok = svc.stageWriteChunk(stageId, slice, offset > 0)
+                if (!ok) throw IOException("Failed staging chunk at $offset for $path")
                 offset = end
             }
         }
-        svc.makeWorldReadWrite(path)
+        val commitResult = svc.commitStagedFile(stageId, path, bytes.size.toLong(), requireGzip).orEmpty()
+        if (commitResult != "OK") {
+            val detail = commitResult.removePrefix("ERR:").trim().ifBlank { "Commit failed" }
+            throw IOException("Verified save write failed for $path: $detail")
+        }
     }
 
     suspend fun isPackageRunning(packageName: String): Boolean = withContext(Dispatchers.IO) {

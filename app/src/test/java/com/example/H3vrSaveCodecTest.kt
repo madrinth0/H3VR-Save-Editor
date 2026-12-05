@@ -504,14 +504,16 @@ class H3vrSaveCodecTest {
         assertEquals(false, (repairedSettings.entries["sprintToggle"] as JsonNode.Bool).value)
         assertEquals(null, H3vrSaveInspector.inspect(afterRepair).turningIssue)
 
-        // 3. Verify HUB Allies injector writes StoreA..StoreF + FashionMeat rescue flags in Flags.json.gz AND unlocks WorkOrderGroups!
+        // 3. Verify HUB Allies injector writes clean StoreA..StoreE + DefaultCosmeticsGranted in Flags.json.gz (without speculative spam keys) AND unlocks WorkOrderGroups!
         val afterAllies = com.example.data.codec.H3vrCatalog.injectAllHubAllies(afterRepair)
         val flagsAfterAllies = ((afterAllies.updatedFiles.first { it.displayName == "Flags.json.gz" }.root as JsonNode.Obj)
             .entries["Data"] as JsonNode.Obj).entries["Flags"] as JsonNode.Obj
         assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreB"))
-        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreF"))
-        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/AllyUnlock_FashionMeat"))
-        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/StoreUnlock_FashionMeat"))
+        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreE"))
+        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/DefaultCosmeticsGranted"))
+        assertFalse(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreF"))
+        assertFalse(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/AllyUnlock_FashionMeat"))
+        assertFalse(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/StoreUnlock_FashionMeat"))
         val woGroups = ((afterAllies.updatedFiles.first { it.displayName == "WorkOrders.json.gz" }.root as JsonNode.Obj)
             .entries["Data"] as JsonNode.Obj).entries["UnlockedWorkOrderGroups"] as JsonNode.Obj
         assertEquals("1", (woGroups.entries["extref://footlong.base/ID_Foremeat"] as JsonNode.Num).raw)
@@ -519,13 +521,13 @@ class H3vrSaveCodecTest {
         assertEquals("1", (woGroups.entries["extref://footlong.base/ID_StarterMeat"] as JsonNode.Num).raw)
         assertEquals("1", (woGroups.entries["extref://footlong.base/ID_FashionMeat"] as JsonNode.Num).raw)
 
-        // 4. Verify Freeplay injector removes bogus LevelUnlock_Bunker_2_Hubs, normalizes Offices 999999->1, and injects Infected Reach (B1-A) + Bunker 3/4/5/6!
+        // 4. Verify Freeplay injector removes bogus LevelUnlock_Bunker_2_Hubs, normalizes Offices 999999->1, and injects clean Bunker 1/3/4/5/6!
         val afterLevels = com.example.data.codec.H3vrCatalog.injectAllFreeplayLevels(afterAllies.updatedFiles)
         val flagsAfterLevels = ((afterLevels.updatedFiles.first { it.displayName == "Flags.json.gz" }.root as JsonNode.Obj)
             .entries["Data"] as JsonNode.Obj).entries["Flags"] as JsonNode.Obj
         assertFalse(flagsAfterLevels.entries.containsKey("extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Hubs"))
-        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_1A_InfectedReach"] as JsonNode.Num).raw)
-        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_1_InfectedUpperReach"] as JsonNode.Num).raw)
+        assertFalse(flagsAfterLevels.entries.containsKey("extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_1A_InfectedReach"))
+        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_1_UpperReach"] as JsonNode.Num).raw)
         assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Offices"] as JsonNode.Num).raw)
         assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_3_Warehouses"] as JsonNode.Num).raw)
         assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_4_Habs"] as JsonNode.Num).raw)
@@ -548,6 +550,81 @@ class H3vrSaveCodecTest {
         val playStatsOriginal = files.first { it.displayName == "PlayStats.json.gz" }.root
         val playStatsFinal = afterSanitize.updatedFiles.first { it.displayName == "PlayStats.json.gz" }.root
         assertTrue(playStatsOriginal === playStatsFinal)
+    }
+
+    @Test
+    fun sanitizerRepairsInt32OverflowsAndStripsLegacySpamFlagsAndProtectsParentFiles() {
+        val overflowEconomy = """{"Version":0,"Data":{"Money":9999999999,"Meat":-50,"Metal":500,"Mustard":3000000000}}"""
+        val overflowXp = """{"Version":0,"Data":{"Experience":99999999999}}"""
+        val spamFlags = """
+            {
+              "Version": 0,
+              "Data": {
+                "Flags": {
+                  "extref://footlong.base/FacilityFlag/BaseUpgrade/StoreA": 1,
+                  "extref://footlong.base/FacilityFlag/BaseUpgrade/StoreB": 1,
+                  "extref://footlong.base/FacilityFlag/BaseUpgrade/StoreF": 1,
+                  "extref://footlong.base/FacilityFlag/AllyUnlock_FashionMeat": 1,
+                  "extref://footlong.base/FacilityFlag/HubAlly/FashionMeat": 1,
+                  "extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_1A_InfectedReach": 1,
+                  "extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Offices": 1
+                }
+              }
+            }
+        """.trimIndent()
+        val parentGlobal = """{"Version":0,"Data":{"ProfilesUnlocked":false}}"""
+
+        fun makeFile(relPath: String, name: String, json: String): LoadedSaveFile {
+            val root = JsonAstCodec.parse(json)
+            return LoadedSaveFile(
+                relativePath = relPath,
+                displayName = name,
+                documentUriString = "shizuku:///test/$name",
+                root = root,
+                originalRoot = root,
+                isGzipped = true,
+                rawByteSize = json.length,
+                decodedTextSize = json.length,
+                originalPrettyPrinted = false
+            )
+        }
+
+        val files = listOf(
+            makeFile("footlong.base/Economy.json.gz", "Economy.json.gz", overflowEconomy),
+            makeFile("footlong.base/Experience.json.gz", "Experience.json.gz", overflowXp),
+            makeFile("footlong.base/Flags.json.gz", "Flags.json.gz", spamFlags),
+            makeFile("../GlobalProfiles.json.gz", "GlobalProfiles.json.gz", parentGlobal)
+        )
+
+        // Parent SaveData/ sibling files must be strictly protected from auto-edit
+        assertTrue(H3vrSaveInspector.isProtectedFromAutoEdit("../GlobalProfiles.json.gz"))
+        val inspectedBefore = H3vrSaveInspector.inspect(files)
+        assertEquals(1, inspectedBefore.protectedRuntimeFileCount)
+        assertEquals(8, inspectedBefore.corruptedValueCount)
+
+        // Sanitizer fixes Int32 overflows (>2B), negative resources, and strips all 4 legacy spam flags
+        val sanitized = com.example.data.codec.H3vrCatalog.sanitizeCorruptedSaveValues(files)
+        assertEquals(8, sanitized.cleanedCount)
+        assertEquals(0, H3vrSaveInspector.inspect(sanitized.updatedFiles).corruptedValueCount)
+
+        val econData = ((sanitized.updatedFiles[0].root as JsonNode.Obj).entries["Data"] as JsonNode.Obj).entries
+        assertEquals("999999", (econData["Money"] as JsonNode.Num).raw)
+        assertEquals("0", (econData["Meat"] as JsonNode.Num).raw)
+        assertEquals("500", (econData["Metal"] as JsonNode.Num).raw)
+        assertEquals("999999", (econData["Mustard"] as JsonNode.Num).raw)
+
+        val xpData = ((sanitized.updatedFiles[1].root as JsonNode.Obj).entries["Data"] as JsonNode.Obj).entries
+        assertEquals("999999", (xpData["Experience"] as JsonNode.Num).raw)
+
+        val cleanedFlags = ((sanitized.updatedFiles[2].root as JsonNode.Obj).entries["Data"] as JsonNode.Obj)
+            .entries["Flags"] as JsonNode.Obj
+        assertTrue(cleanedFlags.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreA"))
+        assertTrue(cleanedFlags.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreB"))
+        assertTrue(cleanedFlags.entries.containsKey("extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Offices"))
+        assertFalse(cleanedFlags.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreF"))
+        assertFalse(cleanedFlags.entries.containsKey("extref://footlong.base/FacilityFlag/AllyUnlock_FashionMeat"))
+        assertFalse(cleanedFlags.entries.containsKey("extref://footlong.base/FacilityFlag/HubAlly/FashionMeat"))
+        assertFalse(cleanedFlags.entries.containsKey("extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_1A_InfectedReach"))
     }
 }
 

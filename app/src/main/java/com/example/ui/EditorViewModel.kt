@@ -714,18 +714,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         newValue: Double,
         isIntegral: Boolean
     ) {
+        val safeValue = if (newValue.isFinite()) {
+            newValue.coerceIn(0.0, MAX_SAFE_INT32_DOUBLE)
+        } else {
+            0.0
+        }
         val targetId = "$fileRelativePath::${jsonPath.toDisplayString()}"
         // 1. Instant lightweight UI patch on inspected list
         _uiState.update { current ->
             current.copy(
-                inspected = current.inspected.patchNumeric(targetId, newValue)
+                inspected = current.inspected.patchNumeric(targetId, safeValue)
             )
         }
-        // 2. Apply AST mutation off the Main Thread
+        // 2. Apply AST mutation off the Main Thread (strictly within C# Int32 range!)
         val newNode = if (isIntegral) {
-            JsonNode.Num.ofLong(newValue.toLong())
+            JsonNode.Num.ofLong(safeValue.toLong().coerceIn(0L, MAX_SAFE_INT32))
         } else {
-            JsonNode.Num.ofDouble(newValue)
+            JsonNode.Num.ofDouble(safeValue)
         }
         mutateFileNodeAsync(fileRelativePath, reinspect = false) { root ->
             JsonAstCodec.setAtPath(root, jsonPath, newNode)
@@ -733,6 +738,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun maxAllInCategory(category: NumericCategory, targetAmount: Long = 999_999L) {
+        val safeTarget = targetAmount.coerceIn(0L, MAX_SAFE_INT32)
         val fields: List<DetectedNumericField> = when (category) {
             NumericCategory.CURRENCY -> _uiState.value.inspected.currencies
             NumericCategory.RESOURCE -> _uiState.value.inspected.resources
@@ -747,7 +753,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     val targets = byFile[file.relativePath] ?: return@map file
                     var nextRoot = file.root
                     for (field in targets) {
-                        val node = if (field.isIntegral) JsonNode.Num.ofLong(targetAmount) else JsonNode.Num.ofDouble(targetAmount.toDouble())
+                        val node = if (field.isIntegral) JsonNode.Num.ofLong(safeTarget) else JsonNode.Num.ofDouble(safeTarget.toDouble())
                         nextRoot = JsonAstCodec.setAtPath(nextRoot, field.jsonPath, node)
                     }
                     file.copy(root = nextRoot, isDirty = true)
@@ -757,7 +763,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         loadedFiles = updatedFiles,
                         inspected = inspected,
-                        snackbarMessage = "Boosted ${fields.size} field(s) to $targetAmount"
+                        snackbarMessage = "Boosted ${fields.size} field(s) to $safeTarget"
                     )
                 }
             }
@@ -777,7 +783,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateTierField(fileRelativePath: String, jsonPath: JsonPath, newLevel: Long) {
-        val clamped = newLevel.coerceAtLeast(0L)
+        val clamped = newLevel.coerceIn(0L, MAX_SAFE_TIER)
         val targetId = "$fileRelativePath::${jsonPath.toDisplayString()}"
         _uiState.update { current ->
             current.copy(inspected = current.inspected.patchTier(targetId, clamped))
@@ -1131,7 +1137,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 if (wasRunning) {
                     _uiState.update { it.copy(busyMessage = "Closing running H3VR2 so saves stick...") }
                     shizukuBridge.forceStopPackage(H3VR2_PACKAGE)
-                    delay(350L)
+                    delay(500L)
+                    if (shizukuBridge.isPackageRunning(H3VR2_PACKAGE)) {
+                        shizukuBridge.forceStopPackage(H3VR2_PACKAGE)
+                        delay(400L)
+                    }
+                    _uiState.update { it.copy(isH3vrRunning = shizukuBridge.isPackageRunning(H3VR2_PACKAGE)) }
                 }
 
                 if (state.autoBackupBeforeSave && state.activeProfile != null && state.allEntries.isNotEmpty()) {
@@ -1740,6 +1751,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     companion object {
         const val H3VR2_PACKAGE = "com.rustltd.h3vr2"
+        const val MAX_SAFE_INT32 = 2_000_000_000L
+        const val MAX_SAFE_INT32_DOUBLE = 2_000_000_000.0
+        const val MAX_SAFE_TIER = 100L
     }
 }
 

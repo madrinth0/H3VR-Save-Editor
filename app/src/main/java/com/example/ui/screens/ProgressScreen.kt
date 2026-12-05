@@ -199,12 +199,12 @@ fun ProgressScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "${inspected.corruptedValueCount} Legacy Corrupted Value(s) Found",
+                                text = "${inspected.corruptedValueCount} Corrupted / Risky Save Value(s) Found",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )
                             Text(
-                                text = "Resets 999999 flag/work-order targets, removes invalid Bunker_2_* keys, and fixes firearm hammer states in Inventory.json.gz.",
+                                text = "Fixes H3VR2 'STATS TEXT' profile load errors: strips invalid/speculative extref flags, clamps Int32 overflows (>2B) in Economy & XP, resets 999999 work-order targets, and repairs firearm hammer states.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )

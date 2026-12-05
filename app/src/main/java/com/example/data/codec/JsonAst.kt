@@ -37,10 +37,11 @@ sealed class JsonNode {
         companion object {
             fun ofLong(value: Long): Num = Num(value.toString(), isIntegral = true)
             fun ofDouble(value: Double): Num {
-                val formatted = if (value % 1.0 == 0.0 && value >= Long.MIN_VALUE && value <= Long.MAX_VALUE) {
-                    "${value.toLong()}.0"
+                val safe = if (value.isFinite()) value else 0.0
+                val formatted = if (safe % 1.0 == 0.0 && safe >= Long.MIN_VALUE && safe <= Long.MAX_VALUE) {
+                    "${safe.toLong()}.0"
                 } else {
-                    value.toString()
+                    safe.toString()
                 }
                 return Num(formatted, isIntegral = false)
             }

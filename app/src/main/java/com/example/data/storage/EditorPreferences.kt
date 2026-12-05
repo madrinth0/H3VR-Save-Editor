@@ -15,6 +15,7 @@ private val Context.vendosDataStore: DataStore<Preferences> by preferencesDataSt
 data class UserSettings(
     val linkedTreeUri: String? = null,
     val linkedSingleFileUri: String? = null,
+    val linkedLocalPath: String? = null,
     val linkedLabel: String = "",
     val lastProfileId: String? = null,
     val autoBackupBeforeSave: Boolean = true,
@@ -26,6 +27,7 @@ class EditorPreferences(private val context: Context) {
     private object Keys {
         val LINKED_TREE_URI = stringPreferencesKey("linked_tree_uri")
         val LINKED_SINGLE_FILE_URI = stringPreferencesKey("linked_single_file_uri")
+        val LINKED_LOCAL_PATH = stringPreferencesKey("linked_local_path")
         val LINKED_LABEL = stringPreferencesKey("linked_label")
         val LAST_PROFILE_ID = stringPreferencesKey("last_profile_id")
         val AUTO_BACKUP_BEFORE_SAVE = booleanPreferencesKey("auto_backup_before_save")
@@ -36,6 +38,7 @@ class EditorPreferences(private val context: Context) {
         UserSettings(
             linkedTreeUri = prefs[Keys.LINKED_TREE_URI],
             linkedSingleFileUri = prefs[Keys.LINKED_SINGLE_FILE_URI],
+            linkedLocalPath = prefs[Keys.LINKED_LOCAL_PATH],
             linkedLabel = prefs[Keys.LINKED_LABEL] ?: "",
             lastProfileId = prefs[Keys.LAST_PROFILE_ID],
             autoBackupBeforeSave = prefs[Keys.AUTO_BACKUP_BEFORE_SAVE] ?: true,
@@ -47,6 +50,7 @@ class EditorPreferences(private val context: Context) {
         context.vendosDataStore.edit { prefs ->
             prefs[Keys.LINKED_TREE_URI] = uriString
             prefs.remove(Keys.LINKED_SINGLE_FILE_URI)
+            prefs.remove(Keys.LINKED_LOCAL_PATH)
             prefs[Keys.LINKED_LABEL] = label
         }
     }
@@ -55,6 +59,16 @@ class EditorPreferences(private val context: Context) {
         context.vendosDataStore.edit { prefs ->
             prefs[Keys.LINKED_SINGLE_FILE_URI] = uriString
             prefs.remove(Keys.LINKED_TREE_URI)
+            prefs.remove(Keys.LINKED_LOCAL_PATH)
+            prefs[Keys.LINKED_LABEL] = label
+        }
+    }
+
+    suspend fun saveLinkedLocalPath(path: String, label: String) {
+        context.vendosDataStore.edit { prefs ->
+            prefs[Keys.LINKED_LOCAL_PATH] = path
+            prefs.remove(Keys.LINKED_TREE_URI)
+            prefs.remove(Keys.LINKED_SINGLE_FILE_URI)
             prefs[Keys.LINKED_LABEL] = label
         }
     }
@@ -63,6 +77,7 @@ class EditorPreferences(private val context: Context) {
         context.vendosDataStore.edit { prefs ->
             prefs.remove(Keys.LINKED_TREE_URI)
             prefs.remove(Keys.LINKED_SINGLE_FILE_URI)
+            prefs.remove(Keys.LINKED_LOCAL_PATH)
             prefs.remove(Keys.LINKED_LABEL)
             prefs.remove(Keys.LAST_PROFILE_ID)
         }

@@ -14,12 +14,14 @@ import com.example.data.codec.JsonPath
 import com.example.data.codec.LoadedSaveFile
 import com.example.data.codec.NumericCategory
 import com.example.data.codec.UnlockCategory
+import com.example.data.storage.AutoDetectResult
 import com.example.data.storage.BackupSnapshot
 import com.example.data.storage.BackupVaultRepository
 import com.example.data.storage.EditorPreferences
 import com.example.data.storage.ProfileDescriptor
 import com.example.data.storage.RawProfileEntry
 import com.example.data.storage.SafSaveRepository
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,6 +43,9 @@ data class EditorUiState(
     val linkedLabel: String = "",
     val linkedTreeUri: String? = null,
     val linkedSingleFileUri: String? = null,
+    val linkedLocalPath: String? = null,
+    val autoDetectStatus: String? = null,
+    val scopedStorageBlocked: Boolean = false,
     val profiles: List<ProfileDescriptor> = emptyList(),
     val activeProfile: ProfileDescriptor? = null,
     val loadedFiles: List<LoadedSaveFile> = emptyList(),
@@ -84,18 +89,42 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
+            var loaded = false
             if (!settings.linkedTreeUri.isNullOrBlank()) {
-                loadLinkedTreeInternal(
+                loaded = loadLinkedTreeInternal(
                     uri = Uri.parse(settings.linkedTreeUri),
                     preferredProfileId = settings.lastProfileId,
                     silentOnPermissionLoss = true
                 )
+            } else if (!settings.linkedLocalPath.isNullOrBlank()) {
+                val localDir = File(settings.linkedLocalPath)
+                if (localDir.exists() && localDir.canRead()) {
+                    loaded = loadLocalDirectoryInternal(
+                        directory = localDir,
+                        label = settings.linkedLabel.ifBlank { localDir.name },
+                        preferredProfileId = settings.lastProfileId,
+                        silent = true
+                    )
+                }
             } else if (!settings.linkedSingleFileUri.isNullOrBlank()) {
-                loadSingleFileInternal(
+                loaded = loadSingleFileInternal(
                     uri = Uri.parse(settings.linkedSingleFileUri),
                     silentOnPermissionLoss = true
                 )
             }
+
+            if (!loaded) {
+                autoDetectSavesInternal(preferredProfileId = settings.lastProfileId, userInitiated = false)
+            }
+        }
+    }
+
+    fun autoDetectSaves() {
+        viewModelScope.launch {
+            autoDetectSavesInternal(
+                preferredProfileId = _uiState.value.activeProfile?.id,
+                userInitiated = true
+            )
         }
     }
 
@@ -154,6 +183,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     linkedLabel = "",
                     linkedTreeUri = null,
                     linkedSingleFileUri = null,
+                    linkedLocalPath = null,
                     profiles = emptyList(),
                     activeProfile = null,
                     loadedFiles = emptyList(),
@@ -181,12 +211,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             if (state.isSingleFileMode && !state.linkedSingleFileUri.isNullOrBlank()) {
                 loadSingleFileInternal(Uri.parse(state.linkedSingleFileUri), silentOnPermissionLoss = false)
+            } else if (!state.linkedLocalPath.isNullOrBlank()) {
+                loadLocalDirectoryInternal(
+                    directory = File(state.linkedLocalPath),
+                    label = state.linkedLabel,
+                    preferredProfileId = state.activeProfile?.id,
+                    silent = false
+                )
             } else if (!state.linkedTreeUri.isNullOrBlank()) {
                 loadLinkedTreeInternal(
                     uri = Uri.parse(state.linkedTreeUri),
                     preferredProfileId = state.activeProfile?.id,
                     silentOnPermissionLoss = false
                 )
+            } else {
+                autoDetectSavesInternal(preferredProfileId = null, userInitiated = true)
             }
         }
     }
@@ -555,13 +594,146 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private suspend fun autoDetectSavesInternal(
+        preferredProfileId: String?,
+        userInitiated: Boolean
+    ) {
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                busyMessage = "Scanning headset for H3VR2 saves...",
+                errorMessage = null
+            )
+        }
+        when (val result = safRepository.autoDetectH3vrSaves()) {
+            is AutoDetectResult.FoundLocalDirectory -> {
+                preferences.saveLinkedLocalPath(result.directory.absolutePath, result.label)
+                val ok = loadLocalDirectoryInternal(
+                    directory = result.directory,
+                    label = result.label,
+                    preferredProfileId = preferredProfileId,
+                    silent = !userInitiated
+                )
+                if (ok) {
+                    _uiState.update {
+                        it.copy(
+                            autoDetectStatus = "Auto-detected ${result.profiles.size} profile(s) in ${result.label}",
+                            scopedStorageBlocked = false,
+                            snackbarMessage = "Auto-detected H3VR2 saves in ${result.label}"
+                        )
+                    }
+                }
+            }
+
+            is AutoDetectResult.FoundPersistedSafTree -> {
+                preferences.saveLinkedTree(result.treeUri.toString(), result.label)
+                val ok = loadLinkedTreeInternal(
+                    uri = result.treeUri,
+                    preferredProfileId = preferredProfileId,
+                    silentOnPermissionLoss = !userInitiated
+                )
+                if (ok) {
+                    _uiState.update {
+                        it.copy(
+                            autoDetectStatus = "Auto-connected to ${result.label}",
+                            scopedStorageBlocked = false,
+                            snackbarMessage = "Auto-detected H3VR2 saves in ${result.label}"
+                        )
+                    }
+                }
+            }
+
+            is AutoDetectResult.ScopedStorageRestricted -> {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        busyMessage = "",
+                        scopedStorageBlocked = true,
+                        autoDetectStatus = "Scanned ${result.checkedLocations} locations. Android Scoped Storage shields ${result.detectedPath} — tap 'Link SaveData Folder' once to grant permanent access.",
+                        snackbarMessage = if (userInitiated) {
+                            "Headset storage requires one-time folder permission for Android/data."
+                        } else null
+                    )
+                }
+            }
+
+            is AutoDetectResult.NotFound -> {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        busyMessage = "",
+                        scopedStorageBlocked = false,
+                        autoDetectStatus = "Scanned ${result.checkedLocations} headset locations — no H3VR2 .json.gz saves found yet. Link your SaveData folder or open a single .json.gz file.",
+                        snackbarMessage = if (userInitiated) {
+                            "No H3VR2 save files detected automatically. Use 'Link SaveData Folder'."
+                        } else null
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun loadLocalDirectoryInternal(
+        directory: File,
+        label: String,
+        preferredProfileId: String?,
+        silent: Boolean
+    ): Boolean {
+        _uiState.update { it.copy(isBusy = true, busyMessage = "Loading headset profiles...", errorMessage = null) }
+        return try {
+            val profiles = safRepository.discoverProfilesFromLocalDir(directory)
+            if (profiles.isEmpty()) {
+                _uiState.update { it.copy(isBusy = false, busyMessage = "") }
+                return false
+            }
+            val chosen = profiles.firstOrNull { it.id == preferredProfileId } ?: profiles.first()
+            preferences.setLastProfileId(chosen.id)
+
+            val bundle = safRepository.loadProfile(chosen)
+            val inspected = H3vrSaveInspector.inspect(bundle.editableFiles)
+            val backups = backupVault.listBackups()
+
+            _uiState.update {
+                it.copy(
+                    isConnected = true,
+                    isSingleFileMode = false,
+                    linkedLabel = label,
+                    linkedTreeUri = null,
+                    linkedSingleFileUri = null,
+                    linkedLocalPath = directory.absolutePath,
+                    scopedStorageBlocked = false,
+                    profiles = profiles,
+                    activeProfile = chosen,
+                    loadedFiles = bundle.editableFiles,
+                    allEntries = bundle.allEntries,
+                    inspected = inspected,
+                    parseWarnings = bundle.parseWarnings,
+                    selectedInspectorFilePath = bundle.editableFiles.firstOrNull()?.relativePath,
+                    backups = backups,
+                    isBusy = false,
+                    busyMessage = ""
+                )
+            }
+            true
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    busyMessage = "",
+                    errorMessage = if (silent) null else "Could not read folder: ${e.message}"
+                )
+            }
+            false
+        }
+    }
+
     private suspend fun loadLinkedTreeInternal(
         uri: Uri,
         preferredProfileId: String?,
         silentOnPermissionLoss: Boolean
-    ) {
+    ): Boolean {
         _uiState.update { it.copy(isBusy = true, busyMessage = "Scanning SaveData profiles...", errorMessage = null) }
-        try {
+        return try {
             val profiles = safRepository.discoverProfiles(uri)
             val label = safRepository.resolveDisplayName(uri)
             val chosen = profiles.firstOrNull { it.id == preferredProfileId } ?: profiles.first()
@@ -578,6 +750,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     linkedLabel = label,
                     linkedTreeUri = uri.toString(),
                     linkedSingleFileUri = null,
+                    linkedLocalPath = null,
+                    scopedStorageBlocked = false,
                     profiles = profiles,
                     activeProfile = chosen,
                     loadedFiles = bundle.editableFiles,
@@ -590,6 +764,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     busyMessage = ""
                 )
             }
+            true
         } catch (e: Exception) {
             _uiState.update {
                 it.copy(
@@ -598,12 +773,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     errorMessage = if (silentOnPermissionLoss) null else "Could not open folder: ${e.message}"
                 )
             }
+            false
         }
     }
 
-    private suspend fun loadSingleFileInternal(uri: Uri, silentOnPermissionLoss: Boolean) {
+    private suspend fun loadSingleFileInternal(uri: Uri, silentOnPermissionLoss: Boolean): Boolean {
         _uiState.update { it.copy(isBusy = true, busyMessage = "Decompressing .json.gz...", errorMessage = null) }
-        try {
+        return try {
             val bundle = safRepository.loadSingleFile(uri)
             val inspected = H3vrSaveInspector.inspect(bundle.editableFiles)
             val backups = backupVault.listBackups()
@@ -614,6 +790,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     linkedLabel = bundle.profile.displayTitle,
                     linkedTreeUri = null,
                     linkedSingleFileUri = uri.toString(),
+                    linkedLocalPath = null,
+                    scopedStorageBlocked = false,
                     profiles = listOf(bundle.profile),
                     activeProfile = bundle.profile,
                     loadedFiles = bundle.editableFiles,
@@ -626,6 +804,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     busyMessage = ""
                 )
             }
+            true
         } catch (e: Exception) {
             _uiState.update {
                 it.copy(
@@ -634,6 +813,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     errorMessage = if (silentOnPermissionLoss) null else "Could not open save file: ${e.message}"
                 )
             }
+            false
         }
     }
 

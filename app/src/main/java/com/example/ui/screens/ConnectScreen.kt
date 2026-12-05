@@ -27,10 +27,12 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -59,7 +61,10 @@ import com.example.ui.theme.VendosAmber
 @Composable
 fun ConnectScreen(
     backupCount: Int,
+    autoDetectStatus: String?,
+    scopedStorageBlocked: Boolean,
     errorMessage: String?,
+    onAutoDetect: () -> Unit,
     onSelectFolder: () -> Unit,
     onOpenSingleFile: () -> Unit,
     onShowGuide: () -> Unit,
@@ -120,7 +125,7 @@ fun ConnectScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             StatusBadgePill(
-                                text = "ON-HEADSET • ZERO ADB",
+                                text = "ON-HEADSET • AUTO-DETECT",
                                 containerColor = Color(0xCC241C0A),
                                 contentColor = VendosAmber,
                                 dotColor = VendosAmber
@@ -184,7 +189,7 @@ fun ConnectScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Uses Android Storage Access Framework (SAF) for persistent read/write access without a PC or ADB tether.",
+                                text = "Automatically scans headset SaveData paths on launch, or grant one-time SAF access to auto-drill straight into Profile0–Profile2.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -201,6 +206,36 @@ fun ConnectScreen(
                         }
                     }
 
+                    if (!autoDetectStatus.isNullOrBlank()) {
+                        Surface(
+                            color = if (scopedStorageBlocked) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Radar,
+                                    contentDescription = null,
+                                    tint = if (scopedStorageBlocked) VendosAmber else SteelCyan,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = autoDetectStatus,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         shape = RoundedCornerShape(12.dp),
@@ -211,7 +246,7 @@ fun ConnectScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "TARGET H3VR2 SAVE DIRECTORY",
+                                text = "AUTO-SCAN TARGET DIRECTORY",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -237,7 +272,21 @@ fun ConnectScreen(
                             ) {
                                 Icon(Icons.Rounded.FolderOpen, contentDescription = null)
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text(stringResource(R.string.action_select_folder))
+                                Text(
+                                    if (scopedStorageBlocked) "Grant SaveData Access"
+                                    else stringResource(R.string.action_select_folder)
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onAutoDetect,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 56.dp)
+                                    .testTag("auto_detect_saves_button")
+                            ) {
+                                Icon(Icons.Rounded.Radar, contentDescription = null)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Auto-Detect Saves")
                             }
                             OutlinedButton(
                                 onClick = onOpenSingleFile,
@@ -248,7 +297,7 @@ fun ConnectScreen(
                             ) {
                                 Icon(Icons.Rounded.Description, contentDescription = null)
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text(stringResource(R.string.action_open_single_file))
+                                Text("Single .json.gz")
                             }
                         }
                     } else {
@@ -262,7 +311,21 @@ fun ConnectScreen(
                             ) {
                                 Icon(Icons.Rounded.FolderOpen, contentDescription = null)
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text(stringResource(R.string.action_select_folder))
+                                Text(
+                                    if (scopedStorageBlocked) "Grant SaveData Folder Access"
+                                    else stringResource(R.string.action_select_folder)
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onAutoDetect,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 52.dp)
+                                    .testTag("auto_detect_saves_button")
+                            ) {
+                                Icon(Icons.Rounded.Radar, contentDescription = null)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Auto-Detect Headset Saves")
                             }
                             OutlinedButton(
                                 onClick = onOpenSingleFile,

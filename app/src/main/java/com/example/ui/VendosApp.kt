@@ -397,7 +397,10 @@ fun VendosApp(
                     if (!showWorkspace) {
                         ConnectScreen(
                             backupCount = state.backups.size,
+                            autoDetectStatus = state.autoDetectStatus,
+                            scopedStorageBlocked = state.scopedStorageBlocked,
                             errorMessage = state.errorMessage,
+                            onAutoDetect = { viewModel.autoDetectSaves() },
                             onSelectFolder = launchFolderPicker,
                             onOpenSingleFile = launchSingleFilePicker,
                             onShowGuide = { showQuestGuide = true },

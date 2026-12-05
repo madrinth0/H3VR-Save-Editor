@@ -5,12 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.example.data.codec.GzipJsonCodec
 import com.example.data.codec.LoadedSaveFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
 import java.util.Locale
 
@@ -36,9 +38,33 @@ data class LoadedProfileBundle(
     val parseWarnings: List<String>
 )
 
+sealed interface AutoDetectResult {
+    data class FoundLocalDirectory(
+        val directory: File,
+        val label: String,
+        val profiles: List<ProfileDescriptor>
+    ) : AutoDetectResult
+
+    data class FoundPersistedSafTree(
+        val treeUri: Uri,
+        val label: String,
+        val profiles: List<ProfileDescriptor>
+    ) : AutoDetectResult
+
+    data class ScopedStorageRestricted(
+        val detectedPath: String,
+        val checkedLocations: Int
+    ) : AutoDetectResult
+
+    data class NotFound(
+        val checkedLocations: Int
+    ) : AutoDetectResult
+}
+
 /**
- * Storage Access Framework (SAF) repository that reads and writes H3VR2 .json.gz save files
- * directly on the headset without requiring broad storage permissions or an ADB tether.
+ * Unified storage repository supporting both automatic headset directory detection (direct File
+ * access when permitted by the headset OS) and Android Storage Access Framework (SAF) persistent
+ * read/write access with deep auto-drilling into com.rustltd.h3vr2/files/SaveData.
  */
 class SafSaveRepository(private val context: Context) {
 
@@ -62,6 +88,9 @@ class SafSaveRepository(private val context: Context) {
     }
 
     fun resolveDisplayName(uri: Uri): String {
+        if (uri.scheme == "file") {
+            return uri.path?.let { File(it).name }?.ifBlank { "SaveData" } ?: "SaveData"
+        }
         val fromQuery = runCatching {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
@@ -82,24 +111,194 @@ class SafSaveRepository(private val context: Context) {
             ?: "SaveData"
     }
 
+    /**
+     * Automatically scans granted SAF permissions and standard Meta Quest / Android H3VR2
+     * save directories without requiring manual browsing.
+     */
+    suspend fun autoDetectH3vrSaves(): AutoDetectResult = withContext(Dispatchers.IO) {
+        var checkedCount = 0
+        var restrictedPath: String? = null
+
+        // 1. Check any previously persisted SAF folder permissions (including parent dirs like Android/data)
+        val persisted = runCatching { resolver.persistedUriPermissions }.getOrDefault(emptyList())
+        for (perm in persisted) {
+            if (!perm.isReadPermission) continue
+            checkedCount++
+            val uri = perm.uri
+            if (DocumentsContract.isTreeUri(uri)) {
+                val profiles = runCatching { discoverProfiles(uri) }.getOrDefault(emptyList())
+                if (profiles.isNotEmpty() && hasAnySaveFilesSaf(profiles.first())) {
+                    return@withContext AutoDetectResult.FoundPersistedSafTree(
+                        treeUri = uri,
+                        label = resolveDisplayName(uri),
+                        profiles = profiles
+                    )
+                }
+            }
+        }
+
+        // 2. Scan standard headset filesystem paths directly
+        val extRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        val candidateDirs = buildList {
+            if (extRoot != null) {
+                add(File(extRoot, "Android/data/com.rustltd.h3vr2/files/SaveData") to "H3VR2 SaveData")
+                add(File(extRoot, "Android/data/com.rustltd.h3vr2/files") to "H3VR2 Files")
+                add(File(extRoot, "Android/data/com.rustltd.h3vr2") to "H3VR2 Data")
+                add(File(extRoot, "SaveData") to "SaveData")
+                add(File(extRoot, "H3VR2/SaveData") to "H3VR2 SaveData")
+                add(File(extRoot, "H3VR2") to "H3VR2")
+                add(File(extRoot, "Documents/H3VR2/SaveData") to "Documents/H3VR2")
+                add(File(extRoot, "Documents/H3VR2") to "Documents/H3VR2")
+                add(File(extRoot, "Download/SaveData") to "Download/SaveData")
+                add(File(extRoot, "Download/H3VR2") to "Download/H3VR2")
+            }
+            context.getExternalFilesDir(null)?.let { appExt ->
+                add(File(appExt, "SaveData") to "App SaveData")
+                add(appExt to "App Files")
+            }
+        }
+
+        for ((dir, label) in candidateDirs) {
+            checkedCount++
+            val isH3vrAndroidData = dir.absolutePath.contains("Android/data/com.rustltd.h3vr2")
+            val children = runCatching { dir.listFiles() }.getOrNull()
+            if (children == null) {
+                if (isH3vrAndroidData && restrictedPath == null) {
+                    // On Android 11+, Android/data/com.rustltd.h3vr2 exists or is shielded by Scoped Storage
+                    val androidDataDir = extRoot?.let { File(it, "Android/data") }
+                    if (dir.exists() || (androidDataDir != null && androidDataDir.exists())) {
+                        restrictedPath = "Android/data/com.rustltd.h3vr2/files/SaveData/"
+                    }
+                }
+                continue
+            }
+
+            val profiles = discoverProfilesFromLocalDir(dir)
+            if (profiles.isNotEmpty() && hasAnySaveFilesLocal(profiles.first())) {
+                return@withContext AutoDetectResult.FoundLocalDirectory(
+                    directory = dir,
+                    label = label,
+                    profiles = profiles
+                )
+            }
+        }
+
+        if (restrictedPath != null) {
+            AutoDetectResult.ScopedStorageRestricted(
+                detectedPath = restrictedPath,
+                checkedLocations = checkedCount
+            )
+        } else {
+            AutoDetectResult.NotFound(checkedLocations = checkedCount)
+        }
+    }
+
+    /**
+     * Discovers H3VR2 Profile0/Profile1/Profile2 folders from a local filesystem directory,
+     * auto-drilling through Android/data/com.rustltd.h3vr2/files/SaveData if given a parent folder.
+     */
+    fun discoverProfilesFromLocalDir(rootDir: File): List<ProfileDescriptor> {
+        if (!rootDir.exists() || !rootDir.isDirectory) return emptyList()
+
+        val saveDataDir = drillToLocalSaveData(rootDir)
+        val children = saveDataDir.listFiles()?.toList().orEmpty()
+        val profileDirs = children
+            .filter { it.isDirectory && PROFILE_REGEX.matches(it.name) }
+            .sortedBy { extractProfileNumber(it.name) }
+
+        return if (profileDirs.isNotEmpty()) {
+            profileDirs.map { dir ->
+                val num = extractProfileNumber(dir.name)
+                val slotLabel = if (num >= 0) "Slot ${num + 1} (${dir.name})" else dir.name
+                ProfileDescriptor(
+                    id = dir.name,
+                    displayTitle = slotLabel,
+                    folderName = dir.name,
+                    treeUriString = Uri.fromFile(dir).toString(),
+                    rootDocumentId = dir.absolutePath
+                )
+            }
+        } else {
+            val num = extractProfileNumber(saveDataDir.name)
+            val title = if (num >= 0) "Slot ${num + 1} (${saveDataDir.name})" else saveDataDir.name
+            listOf(
+                ProfileDescriptor(
+                    id = saveDataDir.name.ifBlank { "LocalSave" },
+                    displayTitle = title.ifBlank { "Headset Save" },
+                    folderName = saveDataDir.name,
+                    treeUriString = Uri.fromFile(saveDataDir).toString(),
+                    rootDocumentId = saveDataDir.absolutePath
+                )
+            )
+        }
+    }
+
+    private fun drillToLocalSaveData(start: File): File {
+        var current = start
+        val drillSteps = listOf("Android", "data", "com.rustltd.h3vr2", "files", "SaveData")
+        for (step in drillSteps) {
+            val next = current.listFiles()?.firstOrNull {
+                it.isDirectory && it.name.equals(step, ignoreCase = true)
+            }
+            if (next != null) {
+                current = next
+            }
+        }
+        return current
+    }
+
+    private fun hasAnySaveFilesLocal(profile: ProfileDescriptor): Boolean {
+        val dir = File(profile.rootDocumentId)
+        if (!dir.exists() || !dir.isDirectory) return false
+        return dir.walkTopDown().maxDepth(4).any { f ->
+            f.isFile && isSaveFileName(f.name)
+        }
+    }
+
+    private fun hasAnySaveFilesSaf(profile: ProfileDescriptor): Boolean {
+        val treeUri = Uri.parse(profile.treeUriString)
+        return containsSaveFileSafRecursive(treeUri, profile.rootDocumentId, depth = 0, maxDepth = 3)
+    }
+
+    private fun containsSaveFileSafRecursive(
+        treeUri: Uri,
+        parentDocId: String,
+        depth: Int,
+        maxDepth: Int
+    ): Boolean {
+        if (depth > maxDepth) return false
+        for (child in listChildren(treeUri, parentDocId)) {
+            if (!child.isDirectory && isSaveFileName(child.name)) return true
+            if (child.isDirectory && containsSaveFileSafRecursive(treeUri, child.documentId, depth + 1, maxDepth)) {
+                return true
+            }
+        }
+        return false
+    }
+
     suspend fun discoverProfiles(treeUri: Uri): List<ProfileDescriptor> = withContext(Dispatchers.IO) {
+        if (treeUri.scheme == "file") {
+            val dir = treeUri.path?.let { File(it) } ?: return@withContext emptyList()
+            return@withContext discoverProfilesFromLocalDir(dir)
+        }
+
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val rootName = rootDocId.substringAfterLast('/').substringAfterLast(':').ifBlank { "SaveData" }
 
-        val topChildren = listChildren(treeUri, rootDocId)
-
-        // If user selected ".../files", descend automatically into "SaveData" if present.
-        val saveDataChild = topChildren.firstOrNull {
-            it.isDirectory && it.name.equals("SaveData", ignoreCase = true)
+        // Automatically drill down if user picked storage root, Android/data, com.rustltd.h3vr2, or files
+        var currentDocId = rootDocId
+        var currentName = rootName
+        val drillChain = listOf("Android", "data", "com.rustltd.h3vr2", "files", "SaveData")
+        for (segment in drillChain) {
+            val children = listChildren(treeUri, currentDocId)
+            val match = children.firstOrNull { it.isDirectory && it.name.equals(segment, ignoreCase = true) }
+            if (match != null) {
+                currentDocId = match.documentId
+                currentName = match.name
+            }
         }
-        val effectiveParentDocId = saveDataChild?.documentId ?: rootDocId
-        val effectiveParentName = saveDataChild?.name ?: rootName
-        val effectiveChildren = if (saveDataChild != null) {
-            listChildren(treeUri, saveDataChild.documentId)
-        } else {
-            topChildren
-        }
 
+        val effectiveChildren = listChildren(treeUri, currentDocId)
         val profileDirs = effectiveChildren
             .filter { it.isDirectory && PROFILE_REGEX.matches(it.name) }
             .sortedBy { extractProfileNumber(it.name) }
@@ -117,25 +316,29 @@ class SafSaveRepository(private val context: Context) {
                 )
             }
         } else {
-            // User selected a specific Profile folder, footlong.base, or a custom save folder directly
-            val num = extractProfileNumber(effectiveParentName)
-            val title = if (num >= 0) "Slot ${num + 1} ($effectiveParentName)" else effectiveParentName
+            val num = extractProfileNumber(currentName)
+            val title = if (num >= 0) "Slot ${num + 1} ($currentName)" else currentName
             listOf(
                 ProfileDescriptor(
-                    id = effectiveParentName,
+                    id = currentName,
                     displayTitle = title,
-                    folderName = effectiveParentName,
+                    folderName = currentName,
                     treeUriString = treeUri.toString(),
-                    rootDocumentId = effectiveParentDocId
+                    rootDocumentId = currentDocId
                 )
             )
         }
     }
 
     suspend fun loadProfile(profile: ProfileDescriptor): LoadedProfileBundle = withContext(Dispatchers.IO) {
-        val treeUri = Uri.parse(profile.treeUriString)
         val allEntries = mutableListOf<RawProfileEntry>()
-        collectFilesRecursive(treeUri, profile.rootDocumentId, "", allEntries)
+        if (profile.treeUriString.startsWith("file://")) {
+            val rootDir = File(profile.rootDocumentId)
+            collectLocalFilesRecursive(rootDir, "", allEntries)
+        } else {
+            val treeUri = Uri.parse(profile.treeUriString)
+            collectFilesRecursive(treeUri, profile.rootDocumentId, "", allEntries)
+        }
 
         val editableFiles = mutableListOf<LoadedSaveFile>()
         val warnings = mutableListOf<String>()
@@ -147,8 +350,7 @@ class SafSaveRepository(private val context: Context) {
         )
 
         for (entry in sortedEntries) {
-            val lower = entry.displayName.lowercase(Locale.US)
-            if (lower.endsWith(".json.gz") || lower.endsWith(".json") || lower.endsWith(".gz")) {
+            if (isSaveFileName(entry.displayName)) {
                 try {
                     val uri = Uri.parse(entry.documentUriString)
                     val bytes = readBytes(uri)
@@ -232,11 +434,21 @@ class SafSaveRepository(private val context: Context) {
     }
 
     suspend fun readBytes(uri: Uri): ByteArray = withContext(Dispatchers.IO) {
+        if (uri.scheme == "file") {
+            val file = uri.path?.let { File(it) } ?: throw IOException("Invalid file path: $uri")
+            return@withContext file.readBytes()
+        }
         resolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IOException("Unable to open input stream for $uri")
     }
 
     suspend fun writeBytes(uri: Uri, bytes: ByteArray) = withContext(Dispatchers.IO) {
+        if (uri.scheme == "file") {
+            val file = uri.path?.let { File(it) } ?: throw IOException("Invalid file path: $uri")
+            file.parentFile?.mkdirs()
+            file.writeBytes(bytes)
+            return@withContext
+        }
         val stream = runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull()
             ?: resolver.openOutputStream(uri, "w")
             ?: throw IOException("Unable to open output stream for $uri (read-only permissions?)")
@@ -246,10 +458,6 @@ class SafSaveRepository(private val context: Context) {
         }
     }
 
-    /**
-     * Writes a map of relativePath -> raw bytes back into a linked SAF profile directory,
-     * creating missing subdirectories or files as needed.
-     */
     suspend fun restoreFilesToProfile(
         profile: ProfileDescriptor,
         filesByRelativePath: Map<String, ByteArray>
@@ -257,6 +465,21 @@ class SafSaveRepository(private val context: Context) {
         if (profile.treeUriString.isBlank()) {
             throw IOException("Single-file mode cannot restore a full profile snapshot. Link a SaveData folder first.")
         }
+
+        if (profile.treeUriString.startsWith("file://")) {
+            val rootDir = File(profile.rootDocumentId)
+            var count = 0
+            for ((relativePath, bytes) in filesByRelativePath) {
+                val clean = relativePath.replace('\\', '/').trimStart('/')
+                if (clean.isBlank() || clean.contains("..")) continue
+                val target = File(rootDir, clean)
+                target.parentFile?.mkdirs()
+                target.writeBytes(bytes)
+                count++
+            }
+            return@withContext count
+        }
+
         val treeUri = Uri.parse(profile.treeUriString)
         var restoredCount = 0
 
@@ -367,6 +590,34 @@ class SafSaveRepository(private val context: Context) {
                 )
             }
         }
+    }
+
+    private fun collectLocalFilesRecursive(
+        dir: File,
+        prefix: String,
+        out: MutableList<RawProfileEntry>
+    ) {
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            val relPath = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
+            if (child.isDirectory) {
+                collectLocalFilesRecursive(child, relPath, out)
+            } else if (child.isFile) {
+                out.add(
+                    RawProfileEntry(
+                        relativePath = relPath,
+                        displayName = child.name,
+                        documentUriString = Uri.fromFile(child).toString(),
+                        sizeBytes = child.length()
+                    )
+                )
+            }
+        }
+    }
+
+    private fun isSaveFileName(name: String): Boolean {
+        val lower = name.lowercase(Locale.US)
+        return lower.endsWith(".json.gz") || lower.endsWith(".json") || lower.endsWith(".gz")
     }
 
     private fun extractProfileNumber(folderName: String): Int {

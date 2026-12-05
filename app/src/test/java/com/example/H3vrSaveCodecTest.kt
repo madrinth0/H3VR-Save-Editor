@@ -322,14 +322,15 @@ class H3vrSaveCodecTest {
 
         // Inject missing Facility Freeplay levels preserving snake_case + "facility_" prefix!
         val freeplayRes = com.example.data.codec.H3vrCatalog.injectAllFreeplayLevels(alliesRes.updatedFiles)
-        assertEquals(4, freeplayRes.injectedCount)
+        assertEquals(5, freeplayRes.injectedCount)
         val afterFreeplayObj = freeplayRes.updatedFiles.first().root as JsonNode.Obj
         val freeplayList = (afterFreeplayObj.entries["FreeplayLevels"] as JsonNode.Arr).items.map { (it as JsonNode.Str).value }
+        assertTrue("facility_infected_reach" in freeplayList)
         assertTrue("facility_warehouses" in freeplayList)
         assertTrue("facility_habs" in freeplayList)
         assertTrue("facility_stilts" in freeplayList)
         assertTrue("facility_bridge" in freeplayList)
-        assertEquals(6, freeplayList.size)
+        assertEquals(7, freeplayList.size)
 
         // Inject & max UPGRADR upgrades to 10/10 and 5/5!
         val upgradesRes = com.example.data.codec.H3vrCatalog.injectAndMaxUpgradrUpgrades(freeplayRes.updatedFiles)
@@ -503,12 +504,14 @@ class H3vrSaveCodecTest {
         assertEquals(false, (repairedSettings.entries["sprintToggle"] as JsonNode.Bool).value)
         assertEquals(null, H3vrSaveInspector.inspect(afterRepair).turningIssue)
 
-        // 3. Verify HUB Allies injector writes StoreA..StoreE in Flags.json.gz AND unlocks WorkOrderGroups!
+        // 3. Verify HUB Allies injector writes StoreA..StoreF + FashionMeat rescue flags in Flags.json.gz AND unlocks WorkOrderGroups!
         val afterAllies = com.example.data.codec.H3vrCatalog.injectAllHubAllies(afterRepair)
         val flagsAfterAllies = ((afterAllies.updatedFiles.first { it.displayName == "Flags.json.gz" }.root as JsonNode.Obj)
             .entries["Data"] as JsonNode.Obj).entries["Flags"] as JsonNode.Obj
         assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreB"))
-        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreE"))
+        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreF"))
+        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/AllyUnlock_FashionMeat"))
+        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/StoreUnlock_FashionMeat"))
         val woGroups = ((afterAllies.updatedFiles.first { it.displayName == "WorkOrders.json.gz" }.root as JsonNode.Obj)
             .entries["Data"] as JsonNode.Obj).entries["UnlockedWorkOrderGroups"] as JsonNode.Obj
         assertEquals("1", (woGroups.entries["extref://footlong.base/ID_Foremeat"] as JsonNode.Num).raw)
@@ -516,11 +519,13 @@ class H3vrSaveCodecTest {
         assertEquals("1", (woGroups.entries["extref://footlong.base/ID_StarterMeat"] as JsonNode.Num).raw)
         assertEquals("1", (woGroups.entries["extref://footlong.base/ID_FashionMeat"] as JsonNode.Num).raw)
 
-        // 4. Verify Freeplay injector removes bogus LevelUnlock_Bunker_2_Hubs, normalizes Offices 999999->1, and injects Bunker 3/4/5/6!
+        // 4. Verify Freeplay injector removes bogus LevelUnlock_Bunker_2_Hubs, normalizes Offices 999999->1, and injects Infected Reach (B1-A) + Bunker 3/4/5/6!
         val afterLevels = com.example.data.codec.H3vrCatalog.injectAllFreeplayLevels(afterAllies.updatedFiles)
         val flagsAfterLevels = ((afterLevels.updatedFiles.first { it.displayName == "Flags.json.gz" }.root as JsonNode.Obj)
             .entries["Data"] as JsonNode.Obj).entries["Flags"] as JsonNode.Obj
         assertFalse(flagsAfterLevels.entries.containsKey("extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Hubs"))
+        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_1A_InfectedReach"] as JsonNode.Num).raw)
+        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_1_InfectedUpperReach"] as JsonNode.Num).raw)
         assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Offices"] as JsonNode.Num).raw)
         assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_3_Warehouses"] as JsonNode.Num).raw)
         assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_4_Habs"] as JsonNode.Num).raw)

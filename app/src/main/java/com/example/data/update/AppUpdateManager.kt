@@ -48,14 +48,17 @@ sealed interface UpdateState {
     data class ReadyToInstall(
         val release: ReleaseInfo,
         val apkFilePath: String,
-        val needsInstallPermission: Boolean
+        val needsInstallPermission: Boolean,
+        val canUseShizukuInstall: Boolean = false
     ) : UpdateState
+    data class Installing(val release: ReleaseInfo) : UpdateState
     data class Error(val message: String, val release: ReleaseInfo? = null) : UpdateState
 }
 
 /**
  * Checks GitHub Releases for newer VendOS Editor builds, verifies download integrity via SHA-256,
- * and hands the verified APK to Android's system PackageInstaller via FileProvider.
+ * and supports both 1-tap Shizuku `pm install -r -d` (ideal for Meta Quest Horizon OS) and
+ * Android's system PackageInstaller via FileProvider.
  */
 class AppUpdateManager(private val context: Context) {
 
@@ -86,6 +89,13 @@ class AppUpdateManager(private val context: Context) {
         }
     }
 
+    fun buildAppDetailsSettingsIntent(): Intent {
+        return Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
     fun buildInstallApkIntent(apkFile: File): Intent {
         val updatesDir = ensureUpdatesDir()
         val canonicalDir = updatesDir.canonicalPath
@@ -111,29 +121,79 @@ class AppUpdateManager(private val context: Context) {
                 "Enter a valid GitHub repository (owner/repo) to check for updates."
             )
 
-        val manifestUrl = "https://github.com/$slug/releases/download/latest/version.json"
-        try {
-            val manifestBytes = fetchSmallHttpsPayload(manifestUrl, MAX_MANIFEST_BYTES)
-            val manifestText = manifestBytes.toString(StandardCharsets.UTF_8)
-            val release = parseVersionManifest(manifestText, slug)
-                ?: return@withContext UpdateState.Error("Release manifest version.json was invalid.")
+        val cacheBust = System.currentTimeMillis()
+        var lastError: String? = null
 
-            if (isNewerRelease(
-                    remote = release,
-                    localVersionCode = currentVersionCode(),
-                    localSha = currentBuildSha()
-                )
-            ) {
-                UpdateState.UpdateAvailable(release)
-            } else {
-                UpdateState.UpToDate(currentVersionName())
+        // 1. Try direct cache-busted manifest URLs first (zero GitHub API rate-limit usage)
+        val directCandidates = listOf(
+            "https://github.com/$slug/releases/latest/download/version.json?t=$cacheBust",
+            "https://github.com/$slug/releases/download/latest/version.json?t=$cacheBust"
+        )
+        for (url in directCandidates) {
+            try {
+                val manifestBytes = fetchSmallHttpsPayload(url, MAX_MANIFEST_BYTES)
+                val manifestText = manifestBytes.toString(StandardCharsets.UTF_8)
+                val release = parseVersionManifest(manifestText, slug)
+                if (release != null) {
+                    return@withContext evaluateRelease(release)
+                }
+            } catch (_: HttpNotFoundException) {
+                // Fall through to next candidate / GitHub REST API
+            } catch (e: Exception) {
+                lastError = e.message
             }
-        } catch (e: HttpNotFoundException) {
-            UpdateState.Error(
-                "No auto-update manifest found yet on $slug (latest release). Push once to GitHub Actions to publish version.json."
+        }
+
+        // 2. Fallback to GitHub Releases REST API (handles any release tag name, prereleases, or APK-only releases)
+        val apiCandidates = listOf(
+            "https://api.github.com/repos/$slug/releases/latest",
+            "https://api.github.com/repos/$slug/releases?per_page=5"
+        )
+        for (apiUrl in apiCandidates) {
+            try {
+                val apiBytes = fetchSmallHttpsPayload(
+                    url = apiUrl,
+                    maxBytes = MAX_API_BYTES,
+                    acceptHeader = "application/vnd.github+json"
+                )
+                val apiText = apiBytes.toString(StandardCharsets.UTF_8)
+                val parsed = parseGitHubReleaseApiPayload(apiText, slug)
+                if (parsed != null) {
+                    // If the release has a version.json asset, fetch it for exact versionCode + SHA-256
+                    val manifestRelease = parsed.manifestUrl?.let { mUrl ->
+                        runCatching {
+                            val sep = if (mUrl.contains('?')) '&' else '?'
+                            val mBytes = fetchSmallHttpsPayload("$mUrl${sep}t=$cacheBust", MAX_MANIFEST_BYTES)
+                            parseVersionManifest(mBytes.toString(StandardCharsets.UTF_8), slug)
+                        }.getOrNull()
+                    }
+                    val effective = manifestRelease ?: parsed.fallbackRelease
+                    if (effective != null) {
+                        return@withContext evaluateRelease(effective)
+                    }
+                }
+            } catch (_: HttpNotFoundException) {
+                // Try next API endpoint
+            } catch (e: Exception) {
+                lastError = e.message
+            }
+        }
+
+        UpdateState.Error(
+            lastError ?: "No GitHub Release with an APK found yet on $slug. Run the Build VendOS Editor APK workflow once."
+        )
+    }
+
+    private fun evaluateRelease(release: ReleaseInfo): UpdateState {
+        return if (isNewerRelease(
+                remote = release,
+                localVersionCode = currentVersionCode(),
+                localSha = currentBuildSha()
             )
-        } catch (e: Exception) {
-            UpdateState.Error(e.message ?: "Could not reach GitHub Releases.")
+        ) {
+            UpdateState.UpdateAvailable(release)
+        } else {
+            UpdateState.UpToDate(currentVersionName())
         }
     }
 
@@ -142,7 +202,7 @@ class AppUpdateManager(private val context: Context) {
         onProgress: (progress: Float, downloaded: Long, total: Long) -> Unit
     ): File = withContext(Dispatchers.IO) {
         require(isAllowedUpdateUrl(release.apkUrl)) {
-            "Blocked untrusted APK download URL."
+            "Blocked untrusted APK download URL (${extractHost(release.apkUrl)})."
         }
 
         val updatesDir = ensureUpdatesDir()
@@ -210,7 +270,7 @@ class AppUpdateManager(private val context: Context) {
             val expectedSha256 = release.sha256.trim().lowercase(Locale.US)
             if (expectedSha256.isNotEmpty() && computedSha256 != expectedSha256) {
                 tempFile.delete()
-                throw IOException("APK SHA-256 checksum mismatch. Download aborted for safety.")
+                throw IOException("APK SHA-256 checksum mismatch. Try checking for updates again.")
             }
 
             if (finalFile.exists()) finalFile.delete()
@@ -241,8 +301,12 @@ class AppUpdateManager(private val context: Context) {
         return dir
     }
 
-    private fun fetchSmallHttpsPayload(url: String, maxBytes: Int): ByteArray {
-        val conn = openVerifiedHttpsConnection(url)
+    private fun fetchSmallHttpsPayload(
+        url: String,
+        maxBytes: Int,
+        acceptHeader: String = "*/*"
+    ): ByteArray {
+        val conn = openVerifiedHttpsConnection(url, acceptHeader = acceptHeader)
         try {
             val code = conn.responseCode
             if (code == HttpURLConnection.HTTP_NOT_FOUND) {
@@ -260,7 +324,7 @@ class AppUpdateManager(private val context: Context) {
                     if (read <= 0) break
                     total += read
                     if (total > maxBytes) {
-                        throw IOException("Update manifest exceeded maximum allowed size.")
+                        throw IOException("Update response exceeded maximum allowed size.")
                     }
                     baos.write(buf, 0, read)
                 }
@@ -271,29 +335,41 @@ class AppUpdateManager(private val context: Context) {
         }
     }
 
-    private fun openVerifiedHttpsConnection(initialUrl: String, maxRedirects: Int = 5): HttpsURLConnection {
+    private fun openVerifiedHttpsConnection(
+        initialUrl: String,
+        maxRedirects: Int = 8,
+        acceptHeader: String = "*/*"
+    ): HttpsURLConnection {
         var currentUrl = initialUrl
         for (hop in 0..maxRedirects) {
             require(isAllowedUpdateUrl(currentUrl)) {
-                "Blocked redirect or request to untrusted host."
+                "Blocked redirect to untrusted host: ${extractHost(currentUrl)}"
             }
             val conn = (URL(currentUrl).openConnection() as? HttpsURLConnection)
                 ?: throw IOException("HTTPS connection required for updates.")
             conn.instanceFollowRedirects = false
-            conn.connectTimeout = 12_000
-            conn.readTimeout = 20_000
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 30_000
+            conn.useCaches = false
             conn.setRequestProperty("User-Agent", "VendOS-Editor/${BuildConfig.VERSION_NAME}")
-            conn.setRequestProperty("Accept", "*/*")
+            conn.setRequestProperty("Accept", acceptHeader)
+            conn.setRequestProperty("Cache-Control", "no-cache")
             conn.connect()
 
             val code = conn.responseCode
             if (code in listOf(301, 302, 303, 307, 308)) {
-                val location = conn.getHeaderField("Location")
+                val location = conn.getHeaderField("Location")?.trim()
                 conn.disconnect()
                 if (location.isNullOrBlank()) {
                     throw IOException("Received redirect without Location header.")
                 }
-                currentUrl = URI(currentUrl).resolve(location).toString()
+                currentUrl = if (location.startsWith("https://", ignoreCase = true) ||
+                    location.startsWith("http://", ignoreCase = true)
+                ) {
+                    location
+                } else {
+                    URI(currentUrl).resolve(location).toString()
+                }
                 continue
             }
             return conn
@@ -303,8 +379,14 @@ class AppUpdateManager(private val context: Context) {
 
     private class HttpNotFoundException(message: String) : IOException(message)
 
+    internal data class ParsedGitHubApiRelease(
+        val manifestUrl: String?,
+        val fallbackRelease: ReleaseInfo?
+    )
+
     companion object {
         private const val MAX_MANIFEST_BYTES = 256 * 1024
+        private const val MAX_API_BYTES = 1024 * 1024
         private const val MAX_APK_BYTES = 150L * 1024L * 1024L
         private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
         private val ALLOWED_EXACT_HOSTS = setOf(
@@ -312,7 +394,9 @@ class AppUpdateManager(private val context: Context) {
             "api.github.com",
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com",
-            "github-releases.githubusercontent.com"
+            "github-releases.githubusercontent.com",
+            "raw.githubusercontent.com",
+            "codeload.github.com"
         )
 
         fun normalizeRepoSlug(raw: String?): String? {
@@ -332,14 +416,24 @@ class AppUpdateManager(private val context: Context) {
             return cleaned
         }
 
+        private fun extractHost(urlString: String): String {
+            return runCatching { URL(urlString).host.orEmpty() }.getOrDefault("invalid-url")
+        }
+
         fun isAllowedUpdateUrl(urlString: String): Boolean {
             return try {
-                val uri = URI(urlString)
-                if (!uri.scheme.equals("https", ignoreCase = true)) return false
-                if (!uri.userInfo.isNullOrEmpty()) return false
-                if (uri.port != -1 && uri.port != 443) return false
-                val host = uri.host?.lowercase(Locale.US) ?: return false
-                host in ALLOWED_EXACT_HOSTS || host.endsWith(".githubusercontent.com")
+                val url = URL(urlString)
+                if (!url.protocol.equals("https", ignoreCase = true)) return false
+                if (!url.userInfo.isNullOrEmpty()) return false
+                if (url.port != -1 && url.port != 443) return false
+                val host = url.host?.lowercase(Locale.US) ?: return false
+                host in ALLOWED_EXACT_HOSTS ||
+                    host.endsWith(".github.com") ||
+                    host.endsWith(".githubusercontent.com") ||
+                    host.endsWith(".githubassets.com") ||
+                    (host.startsWith("github-production-release-asset") && host.endsWith(".amazonaws.com")) ||
+                    (host.startsWith("github-releases") && host.endsWith(".amazonaws.com")) ||
+                    host.endsWith(".blob.core.windows.net")
             } catch (_: Exception) {
                 false
             }
@@ -375,6 +469,68 @@ class AppUpdateManager(private val context: Context) {
                     publishedAt = publishedAt,
                     notes = notes
                 )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        internal fun parseGitHubReleaseApiPayload(jsonText: String, repoSlug: String): ParsedGitHubApiRelease? {
+            return try {
+                val root = JsonAstCodec.parse(jsonText)
+                val releaseObjs: List<JsonNode.Obj> = when (root) {
+                    is JsonNode.Obj -> listOf(root)
+                    is JsonNode.Arr -> root.items.filterIsInstance<JsonNode.Obj>()
+                    else -> emptyList()
+                }
+                for (relObj in releaseObjs) {
+                    val isDraft = (relObj.entries["draft"] as? JsonNode.Bool)?.value == true
+                    if (isDraft) continue
+                    val assets = (relObj.entries["assets"] as? JsonNode.Arr)?.items
+                        ?.filterIsInstance<JsonNode.Obj>().orEmpty()
+
+                    val manifestAsset = assets.firstOrNull {
+                        ((it.entries["name"] as? JsonNode.Str)?.value).equals("version.json", ignoreCase = true)
+                    }
+                    val manifestUrl = (manifestAsset?.entries?.get("browser_download_url") as? JsonNode.Str)?.value
+                        ?.takeIf { isAllowedUpdateUrl(it) }
+
+                    val apkAsset = assets.firstOrNull {
+                        ((it.entries["name"] as? JsonNode.Str)?.value)?.endsWith(".apk", ignoreCase = true) == true
+                    }
+                    val apkUrl = (apkAsset?.entries?.get("browser_download_url") as? JsonNode.Str)?.value
+                        ?.takeIf { isAllowedUpdateUrl(it) }
+
+                    if (manifestUrl == null && apkUrl == null) continue
+
+                    val fallbackRelease = if (apkUrl != null) {
+                        val name = (relObj.entries["name"] as? JsonNode.Str)?.value?.trim().orEmpty()
+                        val tag = (relObj.entries["tag_name"] as? JsonNode.Str)?.value?.trim().orEmpty()
+                        val publishedAt = (apkAsset.entries["updated_at"] as? JsonNode.Str)?.value
+                            ?: (relObj.entries["published_at"] as? JsonNode.Str)?.value.orEmpty()
+                        val sizeBytes = (apkAsset.entries["size"] as? JsonNode.Num)?.asLongOrNull() ?: 0L
+                        val notes = (relObj.entries["body"] as? JsonNode.Str)?.value?.trim().orEmpty()
+                        val extractedVersion = Regex("v?(\\d+\\.\\d+\\.(\\d+))").find("$name $tag")
+                        val versionName = extractedVersion?.groupValues?.getOrNull(1) ?: tag.ifBlank { "latest" }
+                        val buildNum = extractedVersion?.groupValues?.getOrNull(2)?.toIntOrNull()
+                        val versionCode = if (buildNum != null) 100 + buildNum else Int.MAX_VALUE
+                        val assetIdSha = (apkAsset.entries["id"] as? JsonNode.Num)?.asLongOrNull()?.toString()
+                            ?: publishedAt
+                        ReleaseInfo(
+                            versionCode = versionCode,
+                            versionName = versionName,
+                            sha = assetIdSha,
+                            apkUrl = apkUrl,
+                            sha256 = "",
+                            sizeBytes = sizeBytes,
+                            publishedAt = publishedAt,
+                            notes = notes.ifBlank { "GitHub Release ($repoSlug)" }
+                        )
+                    } else {
+                        null
+                    }
+                    return ParsedGitHubApiRelease(manifestUrl = manifestUrl, fallbackRelease = fallbackRelease)
+                }
+                null
             } catch (_: Exception) {
                 null
             }

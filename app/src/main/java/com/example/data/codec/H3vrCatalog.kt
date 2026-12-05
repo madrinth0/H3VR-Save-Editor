@@ -43,8 +43,62 @@ object H3vrCatalog {
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreB" to 1L,
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreC" to 1L,
         "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreD" to 1L,
-        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreE" to 1L
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreE" to 1L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreF" to 1L
     )
+
+    private val HUB_ALLY_CANONICAL_NAMES = listOf(
+        "StarterMeat",
+        "FashionMeat",
+        "PocketMeat",
+        "CannedMeat",
+        "HoardingMeat"
+    )
+
+    /**
+     * Hub Ally / Merchant rescue & unlock flags in `Flags.json.gz -> Data.Flags`.
+     * Covers Rust Ltd.'s FacilityFlag naming conventions (`BaseUpgrade/<Name>`, `<Type>Unlock_<Name>`,
+     * `Rescued_<Name>`, `Ally/<Name>`, `NPC/<Name>`, `Store/<Name>`, `StoreUnlock_StoreHub_*`, etc.)
+     * so rescuing Fashion Meat and all Hub Allies registers cleanly even when `BaseUpgrade/StoreB` alone
+     * only unlocks the store upgrade tier.
+     */
+    val REAL_HUB_ALLY_RESCUE_FLAGS: List<Pair<String, Long>> = buildList {
+        for (ally in HUB_ALLY_CANONICAL_NAMES) {
+            add("${FACILITY_FLAG_PREFIX}AllyUnlock_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}StoreUnlock_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}NPCUnlock_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}MerchantUnlock_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}VendorUnlock_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}HubUnlock_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}Unlock_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}Rescued_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}Rescue_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}HubAlly/$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}Ally/$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}NPC/$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}Store/$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/Store_$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}$ally" to 1L)
+            add("${FACILITY_FLAG_PREFIX}${ally}Unlocked" to 1L)
+            add("${FACILITY_FLAG_PREFIX}${ally}Rescued" to 1L)
+        }
+        // StoreHub indexed patterns matching `Stores.json.gz -> Store/StoreHub_4_FestiveMeat`
+        val storeHubSlots = listOf(
+            "StoreHub_0_StarterMeat",
+            "StoreHub_1_StarterMeat",
+            "StoreHub_1_FashionMeat",
+            "StoreHub_2_FashionMeat",
+            "StoreHub_2_PocketMeat",
+            "StoreHub_3_PocketMeat",
+            "StoreHub_3_HoardingMeat",
+            "StoreHub_4_FestiveMeat"
+        )
+        for (slot in storeHubSlots) {
+            add("${FACILITY_FLAG_PREFIX}StoreUnlock_$slot" to 1L)
+            add("${FACILITY_FLAG_PREFIX}BaseUpgrade/$slot" to 1L)
+        }
+    }
 
     /** Exact HUB Ally work-order group keys in `WorkOrders.json.gz -> Data.UnlockedWorkOrderGroups`. */
     val REAL_WORK_ORDER_GROUPS: List<String> = listOf(
@@ -58,17 +112,39 @@ object H3vrCatalog {
 
     /** Real numbered Facility / Bunker Freeplay level unlock keys in `Flags.json.gz -> Data.Flags`. */
     val REAL_FREEPLAY_LEVEL_FLAGS: List<String> = listOf(
+        // Floor 1 — Upper Reach
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_UpperReach",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_Warehouses",
+        // Floor 1 Alt (B1-A) — Infected Reach / Infected Upper Reach (Slot 2 between Upper Reach & Offices)
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1A_InfectedReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1A_InfectedUpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1A_UpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1A_Infected",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_A_InfectedReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_A_InfectedUpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_A_UpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_InfectedReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_InfectedUpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_UpperReachInfected",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_UpperReach_Infected",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_Infected",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1a_InfectedReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1a_InfectedUpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1Alt_UpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_Alt_UpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1B_InfectedReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1B_InfectedUpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_B1A_InfectedReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_B1A_InfectedUpperReach",
+        // Floor 2 — Offices
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Offices",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Warehouse",
+        // Floor 3 — Warehouses
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Warehouses",
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Warehouse",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Habs",
+        // Floor 4 — Habs
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_4_Habs",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_4_Stilts",
+        // Floor 5 — Stilts
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_5_Stilts",
-        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_5_Bridge",
+        // Future Floor 6 — Bridge
         "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_6_Bridge"
     )
 
@@ -102,6 +178,7 @@ object H3vrCatalog {
 
     val FACILITY_FREEPLAY_LEVELS: List<CatalogEntry> = listOf(
         CatalogEntry("Upper Reach", listOf("Upper", "Reach"), setOf("upperreach", "upper_reach")),
+        CatalogEntry("Infected Reach", listOf("Infected", "Reach"), setOf("infectedreach", "infectedupperreach", "infected_reach", "infected_upper_reach", "b1a")),
         CatalogEntry("Offices", listOf("Offices"), setOf("offices", "office")),
         CatalogEntry("Warehouses", listOf("Warehouses"), setOf("warehouses", "warehouse")),
         CatalogEntry("Habs", listOf("Habs"), setOf("habs", "habitation")),
@@ -124,7 +201,7 @@ object H3vrCatalog {
         "storec" -> "Store C (HUB Ally — Pocket Meat)"
         "stored" -> "Store D (HUB Ally — Canned Meat)"
         "storee" -> "Store E (HUB Ally — Hoarding Meat)"
-        "storef" -> "Store F (HUB Ally)"
+        "storef" -> "Store F (HUB Ally — Festive / Extra)"
         else -> H3vrSaveInspector.prettifyKey(storeCode)
     }
 
@@ -157,7 +234,7 @@ object H3vrCatalog {
                         var injected = 0
                         var upgraded = 0
                         var cleaned = 0
-                        for ((flagKey, desired) in REAL_STORE_FLAGS) {
+                        for ((flagKey, desired) in REAL_STORE_FLAGS + REAL_HUB_ALLY_RESCUE_FLAGS) {
                             val existing = entries[flagKey] as? JsonNode.Num
                             val existingLong = existing?.asLongOrNull()
                             when {

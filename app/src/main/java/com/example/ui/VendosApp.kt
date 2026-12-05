@@ -334,20 +334,33 @@ fun VendosApp(
                             }
                         )
 
-                        // Auto-Update Banner (when a newer GitHub Release is available/downloading/ready)
+                        // Auto-Update Banner (when a newer GitHub Release is available/downloading/ready/installing)
                         val showUpdateBanner = !state.updateBannerDismissed &&
                             (state.updateState is UpdateState.UpdateAvailable ||
                                 state.updateState is UpdateState.Downloading ||
-                                state.updateState is UpdateState.ReadyToInstall)
+                                state.updateState is UpdateState.ReadyToInstall ||
+                                state.updateState is UpdateState.Installing)
                         AnimatedVisibility(visible = showUpdateBanner) {
                             AppUpdateBanner(
                                 updateState = state.updateState,
                                 onDownload = { release -> viewModel.downloadUpdate(release) },
                                 onInstall = { path ->
-                                    runCatching { context.startActivity(viewModel.buildInstallApkIntent(path)) }
+                                    viewModel.installDownloadedUpdate(path) { intent ->
+                                        context.startActivity(intent)
+                                    }
                                 },
                                 onGrantInstallPermission = {
-                                    runCatching { context.startActivity(viewModel.buildUnknownSourcesIntent()) }
+                                    val opened = runCatching {
+                                        context.startActivity(viewModel.buildUnknownSourcesIntent())
+                                    }.isSuccess || runCatching {
+                                        context.startActivity(viewModel.buildAppDetailsIntent())
+                                    }.isSuccess
+                                    if (!opened) {
+                                        viewModel.reportUpdateError(
+                                            "Meta Quest does not expose 'Install unknown apps' here. Start Shizuku for 1-tap direct updates."
+                                        )
+                                        showUpdateDialog = true
+                                    }
                                 },
                                 onOpenDetails = { showUpdateDialog = true },
                                 onDismiss = { viewModel.dismissUpdateBanner() }
@@ -714,13 +727,24 @@ fun VendosApp(
                     updateState = state.updateState,
                     onRepoSlugChange = { viewModel.setUpdateRepoSlug(it) },
                     onToggleAutoCheck = { viewModel.setAutoCheckUpdates(it) },
-                    onCheckNow = { viewModel.checkForUpdates(silent = false) },
+                    onCheckNow = { typedRepo -> viewModel.checkForUpdates(silent = false, repoOverride = typedRepo) },
                     onDownload = { release -> viewModel.downloadUpdate(release) },
                     onInstall = { path ->
-                        runCatching { context.startActivity(viewModel.buildInstallApkIntent(path)) }
+                        viewModel.installDownloadedUpdate(path) { intent ->
+                            context.startActivity(intent)
+                        }
                     },
                     onGrantInstallPermission = {
-                        runCatching { context.startActivity(viewModel.buildUnknownSourcesIntent()) }
+                        val opened = runCatching {
+                            context.startActivity(viewModel.buildUnknownSourcesIntent())
+                        }.isSuccess || runCatching {
+                            context.startActivity(viewModel.buildAppDetailsIntent())
+                        }.isSuccess
+                        if (!opened) {
+                            viewModel.reportUpdateError(
+                                "Meta Quest does not expose 'Install unknown apps' here. Start Shizuku for 1-tap direct updates."
+                            )
+                        }
                     },
                     onDismiss = { showUpdateDialog = false }
                 )

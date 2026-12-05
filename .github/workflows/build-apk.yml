@@ -2,6 +2,8 @@ name: Build VendOS Editor APK
 
 on:
   push:
+    tags-ignore:
+      - latest
   workflow_dispatch:
 
 permissions:
@@ -116,13 +118,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION_NAME: ${{ steps.ver.outputs.version_name }}
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f latest HEAD
+          git push -f origin latest
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest VendOS-Editor.apk version.json --clobber
             gh release edit latest \
+              --latest \
               --title "VendOS Editor v${VERSION_NAME} (Latest Build)" \
               --notes "Auto-built standalone APK for Meta Quest / Android. Existing installs auto-update directly from this release."
           else
             gh release create latest VendOS-Editor.apk version.json \
+              --latest \
               --title "VendOS Editor v${VERSION_NAME} (Latest Build)" \
               --notes "Auto-built standalone APK for Meta Quest / Android. Existing installs auto-update directly from this release."
           fi

@@ -12,4 +12,5 @@ interface IH3vrFileService {
     boolean makeWorldReadWrite(String filePath);
     boolean isPackageRunning(String packageName);
     boolean forceStopPackage(String packageName);
+    String installApkFromTempPath(String tempApkPath);
 }

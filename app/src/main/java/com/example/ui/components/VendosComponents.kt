@@ -680,10 +680,10 @@ fun AppUpdateBanner(
                             color = MaterialTheme.colorScheme.onTertiaryContainer
                         )
                         Text(
-                            text = if (updateState.needsInstallPermission) {
-                                "Allow 'Install unknown apps' once to update directly inside Quest."
-                            } else {
-                                "SHA-256 matched. Tap Install to update VendOS Editor."
+                            text = when {
+                                updateState.canUseShizukuInstall -> "SHA-256 matched. Tap Install to update directly via Shizuku."
+                                updateState.needsInstallPermission -> "Allow 'Install unknown apps' once (or start Shizuku) to update inside Quest."
+                                else -> "SHA-256 matched. Tap Install to update VendOS Editor."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
@@ -693,7 +693,7 @@ fun AppUpdateBanner(
                     }
                     Button(
                         onClick = {
-                            if (updateState.needsInstallPermission) {
+                            if (updateState.needsInstallPermission && !updateState.canUseShizukuInstall) {
                                 onGrantInstallPermission()
                             } else {
                                 onInstall(updateState.apkFilePath)
@@ -703,7 +703,13 @@ fun AppUpdateBanner(
                             .heightIn(min = 48.dp)
                             .testTag("banner_install_update_button")
                     ) {
-                        Text(if (updateState.needsInstallPermission) "Allow Install" else "Install")
+                        Text(
+                            when {
+                                updateState.canUseShizukuInstall -> "Install"
+                                updateState.needsInstallPermission -> "Allow Install"
+                                else -> "Install"
+                            }
+                        )
                     }
                     TextButton(
                         onClick = onOpenDetails,
@@ -711,6 +717,27 @@ fun AppUpdateBanner(
                     ) {
                         Text("Details")
                     }
+                }
+            }
+        }
+
+        is UpdateState.Installing -> {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                modifier = modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Installing v${updateState.release.versionName} via Shizuku...",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
             }
         }
@@ -728,13 +755,18 @@ fun AppUpdateDialog(
     updateState: UpdateState,
     onRepoSlugChange: (String) -> Unit,
     onToggleAutoCheck: (Boolean) -> Unit,
-    onCheckNow: () -> Unit,
+    onCheckNow: (String) -> Unit,
     onDownload: (ReleaseInfo) -> Unit,
     onInstall: (apkFilePath: String) -> Unit,
     onGrantInstallPermission: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var draftRepo by remember(repoSlug) { mutableStateOf(repoSlug) }
+    var draftRepo by remember { mutableStateOf(repoSlug) }
+    LaunchedEffect(repoSlug) {
+        if (draftRepo.isBlank() && repoSlug.isNotBlank()) {
+            draftRepo = repoSlug
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -889,15 +921,25 @@ fun AppUpdateDialog(
                                     color = MaterialTheme.colorScheme.onTertiaryContainer
                                 )
                                 Text(
-                                    text = if (updateState.needsInstallPermission) {
-                                        "Tap 'Allow Install Permission' once so Android/Quest lets VendOS Editor launch the update installer."
-                                    } else {
-                                        "Ready to install over your current app without losing backups."
+                                    text = when {
+                                        updateState.canUseShizukuInstall -> "Shizuku is ready — tap below to install over your current app in one tap with zero Quest permission popups."
+                                        updateState.needsInstallPermission -> "Tap 'Allow Install Permission' once (or start Shizuku) so Quest lets VendOS Editor install the update."
+                                        else -> "Ready to install over your current app without losing backups."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer
                                 )
                             }
+                        }
+                    }
+
+                    is UpdateState.Installing -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Installing v${updateState.release.versionName} via Shizuku...",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                     }
 
@@ -934,7 +976,7 @@ fun AppUpdateDialog(
                 is UpdateState.ReadyToInstall -> {
                     Button(
                         onClick = {
-                            if (updateState.needsInstallPermission) {
+                            if (updateState.needsInstallPermission && !updateState.canUseShizukuInstall) {
                                 onGrantInstallPermission()
                             } else {
                                 onInstall(updateState.apkFilePath)
@@ -944,7 +986,13 @@ fun AppUpdateDialog(
                     ) {
                         Icon(Icons.Rounded.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (updateState.needsInstallPermission) "Allow Install Permission" else "Install Update")
+                        Text(
+                            when {
+                                updateState.canUseShizukuInstall -> "Install via Shizuku"
+                                updateState.needsInstallPermission -> "Allow Install Permission"
+                                else -> "Install Update"
+                            }
+                        )
                     }
                 }
 
@@ -954,9 +1002,15 @@ fun AppUpdateDialog(
                     }
                 }
 
+                is UpdateState.Installing -> {
+                    OutlinedButton(onClick = {}, enabled = false) {
+                        Text("Installing...")
+                    }
+                }
+
                 else -> {
                     Button(
-                        onClick = onCheckNow,
+                        onClick = { onCheckNow(draftRepo) },
                         enabled = updateState !is UpdateState.Checking,
                         modifier = Modifier.testTag("dialog_check_updates_button")
                     ) {

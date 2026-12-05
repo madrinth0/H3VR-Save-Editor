@@ -238,8 +238,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 (prev.shizukuStatus != ShizukuStatus.READY && shizukuNow == ShizukuStatus.READY)
 
             _uiState.update { current ->
+                val canUseShizuku = shizukuNow == ShizukuStatus.READY
                 val updatedUpdateState = when (val u = current.updateState) {
-                    is UpdateState.ReadyToInstall -> u.copy(needsInstallPermission = !canInstallNow)
+                    is UpdateState.ReadyToInstall -> u.copy(
+                        needsInstallPermission = !canInstallNow && !canUseShizuku,
+                        canUseShizukuInstall = canUseShizuku
+                    )
                     else -> u
                 }
                 current.copy(
@@ -358,14 +362,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun checkForUpdates(silent: Boolean = false) {
-        val repo = _uiState.value.updateRepoSlug.ifBlank { updateManager.defaultRepoSlug() }
+    fun checkForUpdates(silent: Boolean = false, repoOverride: String? = null) {
+        if (repoOverride != null) {
+            setUpdateRepoSlug(repoOverride)
+        }
+        val repo = (repoOverride?.let { AppUpdateManager.normalizeRepoSlug(it) ?: it.trim() }
+            ?: _uiState.value.updateRepoSlug)
+            .ifBlank { updateManager.defaultRepoSlug() }
         if (repo.isBlank()) {
             if (!silent) {
                 _uiState.update {
                     it.copy(
                         updateState = UpdateState.Error(
-                            "Enter your GitHub repository (owner/repo) below to check GitHub Releases for updates."
+                            "Enter your GitHub repository (owner/repo) above to check GitHub Releases for updates."
                         )
                     )
                 }
@@ -434,15 +443,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 }
-                val needsPerm = !updateManager.canRequestPackageInstalls()
+                val canUseShizuku = shizukuBridge.refreshStatus() == ShizukuStatus.READY
+                val needsPerm = !updateManager.canRequestPackageInstalls() && !canUseShizuku
                 _uiState.update {
                     it.copy(
                         updateState = UpdateState.ReadyToInstall(
                             release = release,
                             apkFilePath = apkFile.absolutePath,
-                            needsInstallPermission = needsPerm
+                            needsInstallPermission = needsPerm,
+                            canUseShizukuInstall = canUseShizuku
                         ),
-                        snackbarMessage = "Update v${release.versionName} verified (SHA-256) and ready to install."
+                        snackbarMessage = if (canUseShizuku) {
+                            "Update v${release.versionName} verified. Tap 'Install via Shizuku' to update."
+                        } else {
+                            "Update v${release.versionName} verified (SHA-256) and ready to install."
+                        }
                     )
                 }
             } catch (e: Exception) {
@@ -455,6 +470,98 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
+        }
+    }
+
+    /**
+     * Installs a verified downloaded APK.
+     * On Meta Quest where Shizuku is running, uses Shizuku `pm install -r -d` directly
+     * (bypasses Horizon OS's broken "Install unknown apps" UI). Otherwise hands off to Android's
+     * system PackageInstaller via [launchSystemInstaller].
+     */
+    fun installDownloadedUpdate(
+        apkFilePath: String,
+        launchSystemInstaller: (Intent) -> Unit
+    ) {
+        val currentState = _uiState.value.updateState
+        val release = when (currentState) {
+            is UpdateState.ReadyToInstall -> currentState.release
+            is UpdateState.Error -> currentState.release
+            else -> null
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val apkFile = File(apkFilePath)
+            if (!apkFile.isFile || apkFile.length() <= 0L) {
+                _uiState.update {
+                    it.copy(updateState = UpdateState.Error("Update APK file is missing. Tap Check for Updates to download again.", release))
+                }
+                return@launch
+            }
+
+            if (shizukuBridge.refreshStatus() == ShizukuStatus.READY) {
+                if (release != null) {
+                    _uiState.update { it.copy(updateState = UpdateState.Installing(release)) }
+                }
+                val shizukuError = shizukuBridge.installApkViaShizuku(apkFile)
+                if (shizukuError == null) {
+                    _uiState.update {
+                        it.copy(snackbarMessage = "Update installed via Shizuku!")
+                    }
+                    return@launch
+                }
+                // Surface signature mismatch cleanly instead of confusing fallback
+                if (shizukuError.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true) ||
+                    shizukuError.contains("signatures do not match", ignoreCase = true)
+                ) {
+                    _uiState.update {
+                        it.copy(
+                            updateState = UpdateState.Error(
+                                message = "Signature mismatch: your current APK was signed with a different key than GitHub Releases. Uninstall once and install VendOS-Editor.apk from GitHub Releases so all future auto-updates work in-place.",
+                                release = release
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                // Try system installer as fallback if Shizuku install failed for another reason
+                withContext(Dispatchers.Main) {
+                    try {
+                        launchSystemInstaller(updateManager.buildInstallApkIntent(apkFile))
+                    } catch (e: Exception) {
+                        _uiState.update {
+                            it.copy(
+                                updateState = UpdateState.Error(
+                                    message = "Shizuku install failed ($shizukuError) and system installer could not open (${e.message}).",
+                                    release = release
+                                )
+                            )
+                        }
+                    }
+                }
+                return@launch
+            }
+
+            withContext(Dispatchers.Main) {
+                try {
+                    launchSystemInstaller(updateManager.buildInstallApkIntent(apkFile))
+                } catch (e: Exception) {
+                    _uiState.update {
+                        it.copy(
+                            updateState = UpdateState.Error(
+                                message = "Could not launch Quest/Android installer (${e.message ?: "unsupported"}). Start Shizuku for 1-tap in-app updates.",
+                                release = release
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun reportUpdateError(message: String) {
+        val rel = (_uiState.value.updateState as? UpdateState.ReadyToInstall)?.release
+        _uiState.update {
+            it.copy(updateState = UpdateState.Error(message = message, release = rel))
         }
     }
 
@@ -479,6 +586,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun buildUnknownSourcesIntent(): Intent {
         return updateManager.buildUnknownSourcesSettingsIntent()
+    }
+
+    fun buildAppDetailsIntent(): Intent {
+        return updateManager.buildAppDetailsSettingsIntent()
     }
 
     fun selectTab(tab: EditorTab) {

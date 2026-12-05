@@ -536,6 +536,24 @@ object H3vrSaveInspector {
                     val pretty = H3vrCatalog.prettyStoreFlagLabel(storeCode)
                     Triple(UnlockCategory.MERCHANT, pretty, 1L)
                 }
+                shortLower.contains("fashionmeat") ||
+                    shortLower.contains("startermeat") ||
+                    shortLower.contains("pocketmeat") ||
+                    shortLower.contains("cannedmeat") ||
+                    shortLower.contains("hoardingmeat") ||
+                    shortLower.contains("festivemeat") ||
+                    shortLower.startsWith("allyunlock_") ||
+                    shortLower.startsWith("storeunlock_") ||
+                    shortLower.startsWith("npcunlock_") ||
+                    shortLower.startsWith("merchantunlock_") ||
+                    shortLower.startsWith("vendorunlock_") ||
+                    shortLower.startsWith("hubunlock_") ||
+                    shortLower.startsWith("hubally/") ||
+                    shortLower.startsWith("ally/") ||
+                    shortLower.startsWith("npc/") ||
+                    shortLower.startsWith("store/") -> {
+                    Triple(UnlockCategory.MERCHANT, prettifyKey(shortKey.substringAfterLast('/')), 1L)
+                }
                 shortLower.startsWith("baseupgrade/") -> {
                     val upgradeName = shortKey.substringAfterLast('/')
                     val cap = if (upgradeName.lowercase(Locale.US).contains("inventory")) 5L else 10L

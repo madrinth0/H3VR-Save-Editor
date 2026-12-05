@@ -126,6 +126,33 @@ class H3vrShizukuFileService : IH3vrFileService.Stub {
         }.getOrDefault(false)
     }
 
+    override fun installApkFromTempPath(tempApkPath: String): String {
+        val file = File(tempApkPath)
+        val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return "ERR: Invalid APK path."
+        if (!canonical.startsWith("/data/local/tmp/vendos_update") || !canonical.endsWith(".apk")) {
+            return "ERR: Refused untrusted APK staging path."
+        }
+        if (!file.isFile || file.length() <= 0L) {
+            return "ERR: Staged update APK not found."
+        }
+        return try {
+            val proc = ProcessBuilder("pm", "install", "-r", "-d", canonical)
+                .redirectErrorStream(true)
+                .start()
+            val output = proc.inputStream.bufferedReader().use { it.readText().trim() }
+            val exitCode = proc.waitFor()
+            runCatching { file.delete() }
+            if (exitCode == 0 && output.contains("Success", ignoreCase = true)) {
+                "OK"
+            } else {
+                "ERR: ${output.ifBlank { "pm install failed (exit $exitCode)" }}"
+            }
+        } catch (e: Exception) {
+            runCatching { file.delete() }
+            "ERR: ${e.message ?: "Shizuku pm install error"}"
+        }
+    }
+
     companion object {
         private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9_]+(\\.[a-zA-Z0-9_]+)+$")
     }

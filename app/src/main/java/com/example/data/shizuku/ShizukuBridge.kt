@@ -264,6 +264,38 @@ class ShizukuBridge(private val context: Context) {
         runCatching { svc.forceStopPackage(packageName) }.getOrDefault(false)
     }
 
+    /**
+     * Stages a SHA-256 verified update APK into /data/local/tmp/ via Shizuku chunked IPC
+     * and installs it directly with `pm install -r -d` (works cleanly on Meta Quest Horizon OS
+     * without requiring the missing "Install unknown apps" system settings screen).
+     * Returns null on success, or an error message on failure.
+     */
+    suspend fun installApkViaShizuku(localApkFile: java.io.File): String? = withContext(Dispatchers.IO) {
+        val svc = ensureConnected() ?: return@withContext "Shizuku service is not connected."
+        if (!localApkFile.isFile || localApkFile.length() <= 0L) {
+            return@withContext "Downloaded APK file is missing."
+        }
+        val stagedPath = "/data/local/tmp/vendos_update.apk"
+        try {
+            localApkFile.inputStream().use { input ->
+                val buffer = ByteArray(CHUNK_SIZE_BYTES)
+                var firstChunk = true
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    val slice = if (read == buffer.size) buffer else buffer.copyOf(read)
+                    val ok = svc.writeFileChunk(stagedPath, slice, !firstChunk)
+                    if (!ok) return@withContext "Failed staging update APK via Shizuku."
+                    firstChunk = false
+                }
+            }
+            val result = svc.installApkFromTempPath(stagedPath).orEmpty()
+            if (result == "OK") null else result.removePrefix("ERR:").trim().ifBlank { "Shizuku install failed." }
+        } catch (e: Exception) {
+            e.message ?: "Shizuku install failed."
+        }
+    }
+
     fun close() {
         bridgeScope.cancel()
         runCatching {

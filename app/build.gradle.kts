@@ -16,8 +16,13 @@ android {
     applicationId = "com.aistudio.vendoseditor.qrmxkp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = (System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 100).coerceAtLeast(1)
+    versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+
+    val updateRepo = (System.getenv("GITHUB_REPOSITORY") ?: "").trim().replace("\"", "")
+    val buildSha = (System.getenv("GITHUB_SHA") ?: "").trim().take(7).replace("\"", "")
+    buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
+    buildConfigField("String", "BUILD_SHA", "\"$buildSha\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

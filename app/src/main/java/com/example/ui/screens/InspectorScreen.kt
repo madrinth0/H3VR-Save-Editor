@@ -35,6 +35,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -52,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +72,9 @@ import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.SteelCyan
 import com.example.ui.theme.VaultEmerald
 import com.example.ui.theme.VendosAmber
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private data class FlattenedLeaf(
@@ -89,7 +94,7 @@ fun InspectorScreen(
     selectedFilePath: String?,
     onSelectFile: (String?) -> Unit,
     onUpdateNode: (fileRelativePath: String, jsonPath: JsonPath, newNode: JsonNode) -> Unit,
-    onApplyRawJson: (fileRelativePath: String, rawText: String) -> String?,
+    onApplyRawJson: (fileRelativePath: String, rawText: String, onResult: (String?) -> Unit) -> Unit,
     onRevertFile: (fileRelativePath: String) -> Unit,
     onExportJson: (fileRelativePath: String) -> Unit,
     modifier: Modifier = Modifier
@@ -118,7 +123,7 @@ fun InspectorScreen(
                         showBackButton = false,
                         onBack = {},
                         onUpdateNode = { path, node -> onUpdateNode(targetFile.relativePath, path, node) },
-                        onApplyRawJson = { raw -> onApplyRawJson(targetFile.relativePath, raw) },
+                        onApplyRawJson = { raw, cb -> onApplyRawJson(targetFile.relativePath, raw, cb) },
                         onRevertFile = { onRevertFile(targetFile.relativePath) },
                         onExportJson = { onExportJson(targetFile.relativePath) },
                         modifier = Modifier
@@ -148,7 +153,7 @@ fun InspectorScreen(
                     showBackButton = true,
                     onBack = { onSelectFile(null) },
                     onUpdateNode = { path, node -> onUpdateNode(activeFile.relativePath, path, node) },
-                    onApplyRawJson = { raw -> onApplyRawJson(activeFile.relativePath, raw) },
+                    onApplyRawJson = { raw, cb -> onApplyRawJson(activeFile.relativePath, raw, cb) },
                     onRevertFile = { onRevertFile(activeFile.relativePath) },
                     onExportJson = { onExportJson(activeFile.relativePath) },
                     modifier = Modifier.fillMaxSize()
@@ -314,36 +319,68 @@ private fun FileListPane(
     }
 }
 
+private const val MAX_RAW_EDITOR_BYTES = 180_000
+
 @Composable
 private fun FileEditorPane(
     file: LoadedSaveFile,
     showBackButton: Boolean,
     onBack: () -> Unit,
     onUpdateNode: (JsonPath, JsonNode) -> Unit,
-    onApplyRawJson: (String) -> String?,
+    onApplyRawJson: (String, (String?) -> Unit) -> Unit,
     onRevertFile: () -> Unit,
     onExportJson: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scope = rememberCoroutineScope()
     var mode by remember(file.relativePath) { mutableStateOf(InspectorMode.TREE) }
     var searchQuery by remember(file.relativePath) { mutableStateOf("") }
     var editingLeaf by remember { mutableStateOf<FlattenedLeaf?>(null) }
 
-    var rawText by remember(file.relativePath, file.root) {
-        mutableStateOf(JsonAstCodec.serialize(file.root, pretty = true))
-    }
+    var allLeaves by remember(file.relativePath) { mutableStateOf<List<FlattenedLeaf>>(emptyList()) }
+    var isFlattening by remember(file.relativePath) { mutableStateOf(true) }
+
+    var rawText by remember(file.relativePath) { mutableStateOf("") }
+    var isSerializingRaw by remember(file.relativePath) { mutableStateOf(false) }
+    var rawTooLarge by remember(file.relativePath) { mutableStateOf(false) }
     var rawError by remember(file.relativePath) { mutableStateOf<String?>(null) }
+    var isApplyingRaw by remember(file.relativePath) { mutableStateOf(false) }
 
-    LaunchedEffect(file.root) {
-        rawText = JsonAstCodec.serialize(file.root, pretty = true)
+    // Flatten JSON tree off the Main Thread so large save files never cause ANRs or frame drops
+    LaunchedEffect(file.relativePath, file.root) {
+        isFlattening = true
+        val leaves = withContext(Dispatchers.Default) {
+            val list = ArrayList<FlattenedLeaf>(256)
+            flattenLeaves(file.root, JsonPath.ROOT, list, maxLeaves = 600)
+            list
+        }
+        allLeaves = leaves
+        isFlattening = false
+    }
+
+    // Only serialize Raw JSON lazily when Raw mode is actually active, and do it off the Main Thread
+    LaunchedEffect(mode, file.relativePath, file.root) {
+        if (mode != InspectorMode.RAW) return@LaunchedEffect
+        if (file.decodedTextSize > MAX_RAW_EDITOR_BYTES) {
+            rawTooLarge = true
+            isSerializingRaw = false
+            return@LaunchedEffect
+        }
+        rawTooLarge = false
+        isSerializingRaw = true
         rawError = null
+        val serialized = withContext(Dispatchers.Default) {
+            JsonAstCodec.serialize(file.root, pretty = true)
+        }
+        if (serialized.length > MAX_RAW_EDITOR_BYTES) {
+            rawTooLarge = true
+            rawText = ""
+        } else {
+            rawText = serialized
+        }
+        isSerializingRaw = false
     }
 
-    val allLeaves = remember(file.root) {
-        val list = mutableListOf<FlattenedLeaf>()
-        flattenLeaves(file.root, JsonPath.ROOT, list, maxLeaves = 600)
-        list
-    }
     val filteredLeaves = remember(allLeaves, searchQuery) {
         val q = searchQuery.trim().lowercase(Locale.US)
         if (q.isEmpty()) allLeaves
@@ -535,59 +572,130 @@ private fun FileEditorPane(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (rawError != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
+                if (rawTooLarge) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
-                        Text(
-                            text = "JSON Syntax Error: $rawError",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(12.dp)
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = rawText,
-                    onValueChange = {
-                        rawText = it
-                        rawError = null
-                    },
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .testTag("raw_json_editor_field")
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = {
-                            runCatching { JsonAstCodec.parse(rawText) }
-                                .onSuccess { parsed ->
-                                    rawText = JsonAstCodec.serialize(parsed, pretty = true)
-                                    rawError = null
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Large Save Archive (${formatByteSize(file.decodedTextSize.toLong())})",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "Raw text editing is disabled for files over 180 KB to keep VendOS Editor smooth and prevent Quest UI freezes. Use the fast Field Tree tab to edit values, or export the full formatted JSON.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = { mode = InspectorMode.TREE },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Switch to Field Tree")
                                 }
-                                .onFailure { rawError = it.message ?: "Invalid JSON" }
-                        },
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text("Format")
+                                FilledTonalButton(
+                                    onClick = onExportJson,
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Export JSON")
+                                }
+                            }
+                        }
                     }
-                    Button(
-                        onClick = { rawError = onApplyRawJson(rawText) },
+                } else if (isSerializingRaw) {
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("apply_raw_json_button")
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Rounded.Check, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Apply JSON Changes")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                            Text("Formatting JSON...", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                } else {
+                    if (rawError != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "JSON Syntax Error: $rawError",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = rawText,
+                        onValueChange = {
+                            rawText = it
+                            rawError = null
+                        },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .testTag("raw_json_editor_field")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FilledTonalButton(
+                            enabled = !isApplyingRaw,
+                            onClick = {
+                                val snapshot = rawText
+                                scope.launch {
+                                    val result = withContext(Dispatchers.Default) {
+                                        runCatching {
+                                            val parsed = JsonAstCodec.parse(snapshot)
+                                            JsonAstCodec.serialize(parsed, pretty = true)
+                                        }
+                                    }
+                                    result
+                                        .onSuccess { formatted ->
+                                            rawText = formatted
+                                            rawError = null
+                                        }
+                                        .onFailure { rawError = it.message ?: "Invalid JSON" }
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("Format")
+                        }
+                        Button(
+                            enabled = !isApplyingRaw,
+                            onClick = {
+                                isApplyingRaw = true
+                                onApplyRawJson(rawText) { err ->
+                                    rawError = err
+                                    isApplyingRaw = false
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("apply_raw_json_button")
+                        ) {
+                            Icon(Icons.Rounded.Check, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(if (isApplyingRaw) "Applying..." else "Apply JSON Changes")
+                        }
                     }
                 }
             }

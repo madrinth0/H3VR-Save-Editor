@@ -19,7 +19,9 @@ data class UserSettings(
     val linkedLabel: String = "",
     val lastProfileId: String? = null,
     val autoBackupBeforeSave: Boolean = true,
-    val darkTheme: Boolean = true
+    val darkTheme: Boolean = true,
+    val autoCheckUpdates: Boolean = true,
+    val customUpdateRepo: String = ""
 )
 
 class EditorPreferences(private val context: Context) {
@@ -32,6 +34,8 @@ class EditorPreferences(private val context: Context) {
         val LAST_PROFILE_ID = stringPreferencesKey("last_profile_id")
         val AUTO_BACKUP_BEFORE_SAVE = booleanPreferencesKey("auto_backup_before_save")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val CUSTOM_UPDATE_REPO = stringPreferencesKey("custom_update_repo")
     }
 
     val settingsFlow: Flow<UserSettings> = context.vendosDataStore.data.map { prefs ->
@@ -42,7 +46,9 @@ class EditorPreferences(private val context: Context) {
             linkedLabel = prefs[Keys.LINKED_LABEL] ?: "",
             lastProfileId = prefs[Keys.LAST_PROFILE_ID],
             autoBackupBeforeSave = prefs[Keys.AUTO_BACKUP_BEFORE_SAVE] ?: true,
-            darkTheme = prefs[Keys.DARK_THEME] ?: true
+            darkTheme = prefs[Keys.DARK_THEME] ?: true,
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            customUpdateRepo = prefs[Keys.CUSTOM_UPDATE_REPO] ?: ""
         )
     }
 
@@ -98,6 +104,18 @@ class EditorPreferences(private val context: Context) {
     suspend fun setDarkTheme(enabled: Boolean) {
         context.vendosDataStore.edit { prefs ->
             prefs[Keys.DARK_THEME] = enabled
+        }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.vendosDataStore.edit { prefs ->
+            prefs[Keys.AUTO_CHECK_UPDATES] = enabled
+        }
+    }
+
+    suspend fun setCustomUpdateRepo(repoSlug: String) {
+        context.vendosDataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_UPDATE_REPO] = repoSlug
         }
     }
 }

@@ -34,4 +34,7 @@
     <string name="cd_back_to_files">Back to save file list</string>
     <string name="cd_clear_search">Clear search query</string>
     <string name="cd_delete_item">Delete item</string>
+    <string name="action_update_now">Update Now</string>
+    <string name="action_check_updates">Check for Updates</string>
+    <string name="cd_check_updates">Check for app updates</string>
 </resources>

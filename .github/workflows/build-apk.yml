@@ -33,9 +33,11 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Generate debug keystore
+      - name: Restore consistent debug signing keystore
         run: |
-          if [ ! -f debug.keystore ]; then
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -47,25 +49,80 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Compute build version
+        id: ver
+        run: |
+          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
       - name: Build Debug APK
+        env:
+          APP_VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          APP_VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
         run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare APK and version.json manifest
+        env:
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          SHORT_SHA: ${{ steps.ver.outputs.short_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk VendOS-Editor.apk
+          APK_SHA256="$(sha256sum VendOS-Editor.apk | awk '{print $1}')"
+          APK_BYTES="$(stat -c%s VendOS-Editor.apk)"
+          COMMIT_MSG="$(git log -1 --pretty=%s | tr '\n' ' ')"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          python3 - <<'PY' "$VERSION_CODE" "$VERSION_NAME" "$SHORT_SHA" "$REPO" "$APK_SHA256" "$APK_BYTES" "$PUBLISHED_AT" "$COMMIT_MSG"
+          import json, sys
+          version_code = int(sys.argv[1])
+          version_name = sys.argv[2]
+          short_sha = sys.argv[3]
+          repo = sys.argv[4]
+          sha256 = sys.argv[5]
+          size_bytes = int(sys.argv[6])
+          published_at = sys.argv[7]
+          notes = sys.argv[8].strip()
+          manifest = {
+              "versionCode": version_code,
+              "versionName": version_name,
+              "sha": short_sha,
+              "apkUrl": f"https://github.com/{repo}/releases/download/latest/VendOS-Editor.apk",
+              "sha256": sha256,
+              "sizeBytes": size_bytes,
+              "publishedAt": published_at,
+              "notes": notes or f"Build {version_name}"
+          }
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          PY
+          cat version.json
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: VendOS-Editor-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: VendOS-Editor.apk
           if-no-files-found: error
 
-      - name: Publish direct VendOS-Editor.apk to Latest Release
+      - name: Publish VendOS-Editor.apk and version.json to Latest Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk VendOS-Editor.apk
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest VendOS-Editor.apk --clobber
+            gh release upload latest VendOS-Editor.apk version.json --clobber
+            gh release edit latest \
+              --title "VendOS Editor v${VERSION_NAME} (Latest Build)" \
+              --notes "Auto-built standalone APK for Meta Quest / Android. Existing installs auto-update directly from this release."
           else
-            gh release create latest VendOS-Editor.apk \
-              --title "VendOS Editor (Latest Build)" \
-              --notes "Auto-built standalone APK for Meta Quest / Android. Download VendOS-Editor.apk directly and sideload onto your headset."
+            gh release create latest VendOS-Editor.apk version.json \
+              --title "VendOS Editor v${VERSION_NAME} (Latest Build)" \
+              --notes "Auto-built standalone APK for Meta Quest / Android. Existing installs auto-update directly from this release."
           fi

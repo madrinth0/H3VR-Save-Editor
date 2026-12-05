@@ -18,16 +18,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material.icons.rounded.Upgrade
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,6 +76,10 @@ fun ProgressScreen(
     onRemoveStringEntry: (fileRelativePath: String, jsonPath: JsonPath, entryToRemove: String) -> Unit,
     onUnlockCategory: (UnlockCategory) -> Unit,
     onUnlockEverything: () -> Unit,
+    onUnlockFashionMeatAndAllies: () -> Unit,
+    onUnlockAllFreeplayLevels: () -> Unit,
+    onMaxAllUpgradr: () -> Unit,
+    onRepairVrTurning: (targetTurnMode: Long, resetComfortToggles: Boolean) -> Unit,
     onOpenInspector: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -104,41 +115,160 @@ fun ProgressScreen(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Master One-Tap Power Card
-        if (inspected.totalProgressFields + inspected.totalHubFields > 0) {
+        // VR Turning Safeguard Repair Banner (shown automatically if TurnMode is None or out-of-range)
+        inspected.turningIssue?.let { issue ->
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Build,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "VR Turning Disabled (TurnMode = ${issue.currentTurnMode})",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        Text(
+                            text = "Detected a disabled or invalid TurnMode in ${issue.fileRelativePath}. CONFIGUR/VR settings are now protected from Unlock All. Tap below to restore turning immediately:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { onRepairVrTurning(1L, true) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("repair_snap_turn_button")
+                            ) {
+                                Text("Restore Snap Turn")
+                            }
+                            OutlinedButton(
+                                onClick = { onRepairVrTurning(2L, true) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("repair_smooth_turn_button")
+                            ) {
+                                Text("Restore Smooth Turn")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Master One-Tap Power Card + H3VR2 Quick Catalog Presets
+        if (fileCount > 0) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Master Progression Unlocker",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "Unlock all Freeplay levels, max Upgrade tiers, mark Purchases & Story milestones complete, and enable HUB unlocks in one tap.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Button(
-                            onClick = { showMasterUnlockConfirm = true },
-                            modifier = Modifier
-                                .heightIn(min = 50.dp)
-                                .testTag("unlock_everything_button")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Unlock All")
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Master Progression Unlocker",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "Unlocks all 6 Facility Freeplay levels, maxes UPGRADR tiers (10/10 & 5/5), injects Fashion Meat & HUB Allies, and marks progression complete. VR Turning & CONFIGUR settings are strictly protected.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Button(
+                                onClick = { showMasterUnlockConfirm = true },
+                                modifier = Modifier
+                                    .heightIn(min = 50.dp)
+                                    .testTag("unlock_everything_button")
+                            ) {
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Unlock All")
+                            }
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = onUnlockFashionMeatAndAllies,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("preset_unlock_fashion_meat_button")
+                            ) {
+                                Icon(Icons.Rounded.Storefront, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Fashion Meat & Allies (5/5)")
+                            }
+                            FilledTonalButton(
+                                onClick = onUnlockAllFreeplayLevels,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("preset_unlock_freeplay_button")
+                            ) {
+                                Icon(Icons.Rounded.Map, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("All 6 Facility Levels")
+                            }
+                            FilledTonalButton(
+                                onClick = onMaxAllUpgradr,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("preset_max_upgradr_button")
+                            ) {
+                                Icon(Icons.Rounded.Upgrade, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Max UPGRADR (55/55)")
+                            }
+                        }
+
+                        if (inspected.protectedSettingsFileCount > 0) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Shield,
+                                    contentDescription = null,
+                                    tint = VaultEmerald,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "${inspected.protectedSettingsFileCount} VR/CONFIGUR settings file(s) protected from modification",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VaultEmerald
+                                )
+                            }
                         }
                     }
                 }
@@ -356,7 +486,7 @@ fun ProgressScreen(
             title = { Text("Unlock & Max All Progress?") },
             text = {
                 Text(
-                    "This will enable all detected Freeplay levels, Upgrades, Purchases, Story/Progress flags, HUB Merchants, Loadouts, and SpawnR toggles in memory. Changes aren't written to your headset until you tap 'Save to Headset'."
+                    "This will unlock all 6 Facility Freeplay levels, max UPGRADR tiers (10/10 & 5/5), inject Fashion Meat & all 5 HUB Allies, and mark Purchases, Loadouts, SpawnR, and Story milestones complete in memory. VR Turning and CONFIGUR settings are strictly protected and never modified. Tap 'Save to Headset' afterwards to write your changes."
                 )
             },
             confirmButton = {

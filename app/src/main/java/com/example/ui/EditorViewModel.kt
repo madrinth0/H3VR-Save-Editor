@@ -1,11 +1,13 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.codec.DetectedNumericField
 import com.example.data.codec.DetectedUnlockField
+import com.example.data.codec.H3vrCatalog
 import com.example.data.codec.H3vrSaveInspector
 import com.example.data.codec.InspectedProfileData
 import com.example.data.codec.JsonAstCodec
@@ -13,6 +15,7 @@ import com.example.data.codec.JsonNode
 import com.example.data.codec.JsonPath
 import com.example.data.codec.LoadedSaveFile
 import com.example.data.codec.NumericCategory
+import com.example.data.codec.TurningIssueDiagnostic
 import com.example.data.codec.UnlockCategory
 import com.example.data.shizuku.ShizukuBridge
 import com.example.data.shizuku.ShizukuStatus
@@ -23,14 +26,24 @@ import com.example.data.storage.EditorPreferences
 import com.example.data.storage.ProfileDescriptor
 import com.example.data.storage.RawProfileEntry
 import com.example.data.storage.SafSaveRepository
+import com.example.data.update.AppUpdateManager
+import com.example.data.update.ReleaseInfo
+import com.example.data.update.UpdateState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class EditorTab {
     ECONOMY,
@@ -62,6 +75,12 @@ data class EditorUiState(
     val backups: List<BackupSnapshot> = emptyList(),
     val autoBackupBeforeSave: Boolean = true,
     val darkTheme: Boolean = true,
+    val currentVersionName: String = "1.0.0",
+    val currentVersionCode: Int = 100,
+    val autoCheckUpdates: Boolean = true,
+    val updateRepoSlug: String = "",
+    val updateState: UpdateState = UpdateState.Idle,
+    val updateBannerDismissed: Boolean = false,
     val isBusy: Boolean = false,
     val busyMessage: String = "",
     val errorMessage: String? = null,
@@ -77,16 +96,32 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     val safRepository = SafSaveRepository(application.applicationContext, shizukuBridge)
     private val backupVault = BackupVaultRepository(application.applicationContext, safRepository)
     private val preferences = EditorPreferences(application.applicationContext)
+    val updateManager = AppUpdateManager(application.applicationContext)
 
-    private val _uiState = MutableStateFlow(EditorUiState())
+    private val _uiState = MutableStateFlow(
+        EditorUiState(
+            currentVersionName = updateManager.currentVersionName(),
+            currentVersionCode = updateManager.currentVersionCode(),
+            updateRepoSlug = updateManager.defaultRepoSlug()
+        )
+    )
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
+    private val startupFinished = AtomicBoolean(false)
+    private val autoDetectMutex = Mutex()
+    private val mutationMutex = Mutex()
+    private var updateJob: Job? = null
+
     init {
-        // Observe live Shizuku binder / permission changes
+        // Observe live Shizuku binder / permission changes AFTER initial startup completes
         viewModelScope.launch {
             shizukuBridge.status.collect { status ->
                 _uiState.update { it.copy(shizukuStatus = status) }
-                if (status == ShizukuStatus.READY && !_uiState.value.isConnected && !_uiState.value.isBusy) {
+                if (startupFinished.get() &&
+                    status == ShizukuStatus.READY &&
+                    !_uiState.value.isConnected &&
+                    !_uiState.value.isBusy
+                ) {
                     autoDetectSavesInternal(preferredProfileId = null, userInitiated = false)
                 }
             }
@@ -102,16 +137,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        viewModelScope.launch {
+        // Perform ALL startup I/O, binder checks, and file scans completely off the Main Thread
+        viewModelScope.launch(Dispatchers.IO) {
             val settings = preferences.settingsFlow.first()
             val backups = runCatching { backupVault.listBackups() }.getOrDefault(emptyList())
-            val shizukuNow = shizukuBridge.refreshStatus()
+            val shizukuNow = shizukuBridge.refreshStatusAsync()
             val allFilesNow = safRepository.hasAllFilesAccess()
+            val effectiveRepo = settings.customUpdateRepo.ifBlank { updateManager.defaultRepoSlug() }
 
             _uiState.update {
                 it.copy(
                     autoBackupBeforeSave = settings.autoBackupBeforeSave,
                     darkTheme = settings.darkTheme,
+                    autoCheckUpdates = settings.autoCheckUpdates,
+                    updateRepoSlug = effectiveRepo,
                     backups = backups,
                     shizukuStatus = shizukuNow,
                     hasAllFilesAccess = allFilesNow
@@ -154,6 +193,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (!loaded) {
                 autoDetectSavesInternal(preferredProfileId = settings.lastProfileId, userInitiated = false)
             }
+
+            startupFinished.set(true)
+
+            // Non-blocking background update check after saves are ready
+            if (settings.autoCheckUpdates && effectiveRepo.isNotBlank()) {
+                delay(1_200L)
+                checkForUpdatesInternal(repoInput = effectiveRepo, silent = true)
+            }
         }
     }
 
@@ -163,63 +210,202 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Called when the activity resumes (e.g. after returning from All Files Access settings
-     * or after starting the Shizuku service on the headset).
+     * Called when the activity resumes (e.g. after returning from All Files Access settings,
+     * Install Unknown Apps settings, or starting Shizuku on the headset).
+     * Runs entirely off the Main Thread to prevent ANRs during Quest window transitions.
      */
     fun onAppResumed() {
-        val shizukuNow = shizukuBridge.refreshStatus()
-        val allFilesNow = safRepository.hasAllFilesAccess()
-        val prev = _uiState.value
-        val newlyGranted = (!prev.hasAllFilesAccess && allFilesNow) ||
-            (prev.shizukuStatus != ShizukuStatus.READY && shizukuNow == ShizukuStatus.READY)
+        viewModelScope.launch(Dispatchers.IO) {
+            val shizukuNow = shizukuBridge.refreshStatusAsync()
+            val allFilesNow = safRepository.hasAllFilesAccess()
+            val canInstallNow = updateManager.canRequestPackageInstalls()
+            val prev = _uiState.value
+            val newlyGranted = (!prev.hasAllFilesAccess && allFilesNow) ||
+                (prev.shizukuStatus != ShizukuStatus.READY && shizukuNow == ShizukuStatus.READY)
 
-        _uiState.update {
-            it.copy(
-                shizukuStatus = shizukuNow,
-                hasAllFilesAccess = allFilesNow
-            )
-        }
+            _uiState.update { current ->
+                val updatedUpdateState = when (val u = current.updateState) {
+                    is UpdateState.ReadyToInstall -> u.copy(needsInstallPermission = !canInstallNow)
+                    else -> u
+                }
+                current.copy(
+                    shizukuStatus = shizukuNow,
+                    hasAllFilesAccess = allFilesNow,
+                    updateState = updatedUpdateState
+                )
+            }
 
-        if ((!prev.isConnected && newlyGranted) || (!prev.isConnected && shizukuNow == ShizukuStatus.READY)) {
-            autoDetectSaves()
+            if (startupFinished.get() && !prev.isConnected && !prev.isBusy &&
+                (newlyGranted || shizukuNow == ShizukuStatus.READY)
+            ) {
+                autoDetectSavesInternal(preferredProfileId = prev.activeProfile?.id, userInitiated = false)
+            }
         }
     }
 
     fun requestShizukuOrLoad() {
-        when (shizukuBridge.refreshStatus()) {
-            ShizukuStatus.READY -> autoDetectSaves()
-            ShizukuStatus.PERMISSION_REQUIRED -> {
-                val requested = shizukuBridge.requestPermission()
-                if (!requested) {
-                    _uiState.update {
-                        it.copy(errorMessage = "Could not launch Shizuku permission prompt. Open Shizuku on your headset and ensure it is running.")
+        viewModelScope.launch(Dispatchers.IO) {
+            when (shizukuBridge.refreshStatusAsync()) {
+                ShizukuStatus.READY -> autoDetectSavesInternal(
+                    preferredProfileId = _uiState.value.activeProfile?.id,
+                    userInitiated = true
+                )
+                ShizukuStatus.PERMISSION_REQUIRED -> {
+                    val requested = shizukuBridge.requestPermissionAsync()
+                    if (!requested) {
+                        _uiState.update {
+                            it.copy(errorMessage = "Could not launch Shizuku permission prompt. Open Shizuku on your headset and ensure it is running.")
+                        }
                     }
                 }
-            }
-            ShizukuStatus.NOT_RUNNING -> {
-                _uiState.update {
-                    it.copy(
-                        autoDetectStatus = "Shizuku is installed but not running yet. Open Shizuku on your headset, start it via Wireless Debugging, then return here — VendOS Editor will connect automatically."
-                    )
+                ShizukuStatus.NOT_RUNNING -> {
+                    _uiState.update {
+                        it.copy(
+                            autoDetectStatus = "Shizuku is installed but not running yet. Open Shizuku on your headset, start it via Wireless Debugging, then return here — VendOS Editor will connect automatically."
+                        )
+                    }
                 }
-            }
-            ShizukuStatus.NOT_INSTALLED -> {
-                _uiState.update {
-                    it.copy(
-                        autoDetectStatus = "Shizuku is not installed on this headset. Sideload Shizuku (or grant All Files Access below) so VendOS Editor can directly read Android/data/com.rustltd.h3vr2/files/SaveData/."
-                    )
+                ShizukuStatus.NOT_INSTALLED -> {
+                    _uiState.update {
+                        it.copy(
+                            autoDetectStatus = "Shizuku is not installed on this headset. Sideload Shizuku (or grant All Files Access below) so VendOS Editor can directly read Android/data/com.rustltd.h3vr2/files/SaveData/."
+                        )
+                    }
                 }
             }
         }
     }
 
     fun autoDetectSaves() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             autoDetectSavesInternal(
                 preferredProfileId = _uiState.value.activeProfile?.id,
                 userInitiated = true
             )
         }
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        val repo = _uiState.value.updateRepoSlug.ifBlank { updateManager.defaultRepoSlug() }
+        if (repo.isBlank()) {
+            if (!silent) {
+                _uiState.update {
+                    it.copy(
+                        updateState = UpdateState.Error(
+                            "Enter your GitHub repository (owner/repo) below to check GitHub Releases for updates."
+                        )
+                    )
+                }
+            }
+            return
+        }
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            checkForUpdatesInternal(repoInput = repo, silent = silent)
+        }
+    }
+
+    private suspend fun checkForUpdatesInternal(repoInput: String, silent: Boolean) {
+        if (!silent) {
+            _uiState.update { it.copy(updateState = UpdateState.Checking, updateBannerDismissed = false) }
+        }
+        val result = updateManager.checkForUpdate(repoInput)
+        _uiState.update { current ->
+            when (result) {
+                is UpdateState.UpdateAvailable -> current.copy(
+                    updateState = result,
+                    updateBannerDismissed = false
+                )
+                is UpdateState.Error -> if (silent) {
+                    current
+                } else {
+                    current.copy(updateState = result)
+                }
+                is UpdateState.UpToDate -> if (silent) {
+                    current.copy(updateState = result)
+                } else {
+                    current.copy(
+                        updateState = result,
+                        snackbarMessage = "VendOS Editor v${result.checkedVersionName} is already up to date."
+                    )
+                }
+                else -> current.copy(updateState = result)
+            }
+        }
+    }
+
+    fun downloadUpdate(release: ReleaseInfo) {
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    updateState = UpdateState.Downloading(
+                        release = release,
+                        progress = 0f,
+                        downloadedBytes = 0L,
+                        totalBytes = release.sizeBytes
+                    ),
+                    updateBannerDismissed = false
+                )
+            }
+            try {
+                val apkFile = updateManager.downloadAndVerifyApk(release) { progress, downloaded, total ->
+                    _uiState.update { current ->
+                        current.copy(
+                            updateState = UpdateState.Downloading(
+                                release = release,
+                                progress = progress,
+                                downloadedBytes = downloaded,
+                                totalBytes = total
+                            )
+                        )
+                    }
+                }
+                val needsPerm = !updateManager.canRequestPackageInstalls()
+                _uiState.update {
+                    it.copy(
+                        updateState = UpdateState.ReadyToInstall(
+                            release = release,
+                            apkFilePath = apkFile.absolutePath,
+                            needsInstallPermission = needsPerm
+                        ),
+                        snackbarMessage = "Update v${release.versionName} verified (SHA-256) and ready to install."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        updateState = UpdateState.Error(
+                            message = e.message ?: "Update download failed.",
+                            release = release
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        _uiState.update { it.copy(autoCheckUpdates = enabled) }
+        viewModelScope.launch(Dispatchers.IO) { preferences.setAutoCheckUpdates(enabled) }
+    }
+
+    fun setUpdateRepoSlug(rawInput: String) {
+        val normalized = AppUpdateManager.normalizeRepoSlug(rawInput) ?: rawInput.trim()
+        _uiState.update { it.copy(updateRepoSlug = normalized) }
+        viewModelScope.launch(Dispatchers.IO) { preferences.setCustomUpdateRepo(normalized) }
+    }
+
+    fun dismissUpdateBanner() {
+        _uiState.update { it.copy(updateBannerDismissed = true) }
+    }
+
+    fun buildInstallApkIntent(apkFilePath: String): Intent {
+        return updateManager.buildInstallApkIntent(File(apkFilePath))
+    }
+
+    fun buildUnknownSourcesIntent(): Intent {
+        return updateManager.buildUnknownSourcesSettingsIntent()
     }
 
     fun selectTab(tab: EditorTab) {
@@ -241,16 +427,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleDarkTheme() {
         val next = !_uiState.value.darkTheme
         _uiState.update { it.copy(darkTheme = next) }
-        viewModelScope.launch { preferences.setDarkTheme(next) }
+        viewModelScope.launch(Dispatchers.IO) { preferences.setDarkTheme(next) }
     }
 
     fun setAutoBackupBeforeSave(enabled: Boolean) {
         _uiState.update { it.copy(autoBackupBeforeSave = enabled) }
-        viewModelScope.launch { preferences.setAutoBackupBeforeSave(enabled) }
+        viewModelScope.launch(Dispatchers.IO) { preferences.setAutoBackupBeforeSave(enabled) }
     }
 
     fun linkFolderUri(uri: Uri) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             safRepository.takePersistablePermissions(uri)
             val label = safRepository.resolveDisplayName(uri)
             preferences.saveLinkedTree(uri.toString(), label)
@@ -259,7 +445,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openSingleFileUri(uri: Uri) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             safRepository.takePersistablePermissions(uri)
             val label = safRepository.resolveDisplayName(uri)
             preferences.saveLinkedSingleFile(uri.toString(), label)
@@ -268,7 +454,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun disconnectSource() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             preferences.clearLinkedSource()
             _uiState.update {
                 it.copy(
@@ -293,7 +479,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectProfile(profile: ProfileDescriptor) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             preferences.setLastProfileId(profile.id)
             loadProfileBundle(profile)
         }
@@ -301,7 +487,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun reloadActiveSource() {
         val state = _uiState.value
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             if (!state.linkedShizukuPath.isNullOrBlank()) {
                 loadShizukuDirectoryInternal(
                     path = state.linkedShizukuPath,
@@ -330,18 +516,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Instant optimistic UI update + background AST mutation so typing numbers or
+     * tapping +10K chips never stutters or re-walks the entire save profile on Main Thread.
+     */
     fun updateNumericField(
         fileRelativePath: String,
         jsonPath: JsonPath,
         newValue: Double,
         isIntegral: Boolean
     ) {
+        val targetId = "$fileRelativePath::${jsonPath.toDisplayString()}"
+        // 1. Instant lightweight UI patch on inspected list
+        _uiState.update { current ->
+            current.copy(
+                inspected = current.inspected.patchNumeric(targetId, newValue)
+            )
+        }
+        // 2. Apply AST mutation off the Main Thread
         val newNode = if (isIntegral) {
             JsonNode.Num.ofLong(newValue.toLong())
         } else {
             JsonNode.Num.ofDouble(newValue)
         }
-        mutateFileNode(fileRelativePath) { root ->
+        mutateFileNodeAsync(fileRelativePath, reinspect = false) { root ->
             JsonAstCodec.setAtPath(root, jsonPath, newNode)
         }
     }
@@ -354,28 +552,49 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (fields.isEmpty()) return
 
-        val byFile = fields.groupBy { it.fileRelativePath }
-        val updatedFiles = _uiState.value.loadedFiles.map { file ->
-            val targets = byFile[file.relativePath] ?: return@map file
-            var nextRoot = file.root
-            for (field in targets) {
-                val node = if (field.isIntegral) JsonNode.Num.ofLong(targetAmount) else JsonNode.Num.ofDouble(targetAmount.toDouble())
-                nextRoot = JsonAstCodec.setAtPath(nextRoot, field.jsonPath, node)
+        viewModelScope.launch(Dispatchers.Default) {
+            mutationMutex.withLock {
+                val byFile = fields.groupBy { it.fileRelativePath }
+                val updatedFiles = _uiState.value.loadedFiles.map { file ->
+                    val targets = byFile[file.relativePath] ?: return@map file
+                    var nextRoot = file.root
+                    for (field in targets) {
+                        val node = if (field.isIntegral) JsonNode.Num.ofLong(targetAmount) else JsonNode.Num.ofDouble(targetAmount.toDouble())
+                        nextRoot = JsonAstCodec.setAtPath(nextRoot, field.jsonPath, node)
+                    }
+                    file.copy(root = nextRoot, isDirty = true)
+                }
+                val inspected = H3vrSaveInspector.inspect(updatedFiles)
+                _uiState.update {
+                    it.copy(
+                        loadedFiles = updatedFiles,
+                        inspected = inspected,
+                        snackbarMessage = "Boosted ${fields.size} field(s) to $targetAmount"
+                    )
+                }
             }
-            file.copy(root = nextRoot)
         }
-        commitLoadedFiles(updatedFiles, snackbar = "Boosted ${fields.size} field(s) to $targetAmount")
     }
 
     fun toggleBoolField(fileRelativePath: String, jsonPath: JsonPath, unlocked: Boolean) {
-        mutateFileNode(fileRelativePath) { root ->
-            JsonAstCodec.setAtPath(root, jsonPath, JsonNode.Bool(unlocked))
+        val targetId = "$fileRelativePath::${jsonPath.toDisplayString()}"
+        val existingField = _uiState.value.inspected.findBoolToggle(targetId)
+        val rawBoolValue = if (existingField?.inverted == true) !unlocked else unlocked
+        _uiState.update { current ->
+            current.copy(inspected = current.inspected.patchBool(targetId, unlocked))
+        }
+        mutateFileNodeAsync(fileRelativePath, reinspect = false) { root ->
+            JsonAstCodec.setAtPath(root, jsonPath, JsonNode.Bool(rawBoolValue))
         }
     }
 
     fun updateTierField(fileRelativePath: String, jsonPath: JsonPath, newLevel: Long) {
         val clamped = newLevel.coerceAtLeast(0L)
-        mutateFileNode(fileRelativePath) { root ->
+        val targetId = "$fileRelativePath::${jsonPath.toDisplayString()}"
+        _uiState.update { current ->
+            current.copy(inspected = current.inspected.patchTier(targetId, clamped))
+        }
+        mutateFileNodeAsync(fileRelativePath, reinspect = false) { root ->
             JsonAstCodec.setAtPath(root, jsonPath, JsonNode.Num.ofLong(clamped))
         }
     }
@@ -390,7 +609,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         if (entries.isEmpty()) return
-        mutateFileNode(fileRelativePath) { root ->
+        mutateFileNodeAsync(fileRelativePath, reinspect = true) { root ->
             JsonAstCodec.updateAtPath(root, jsonPath) { node ->
                 val arr = node as? JsonNode.Arr ?: return@updateAtPath node
                 val existing = arr.items.mapNotNull { (it as? JsonNode.Str)?.value }.toMutableSet()
@@ -406,12 +625,65 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun removeStringListEntry(fileRelativePath: String, jsonPath: JsonPath, entryToRemove: String) {
-        mutateFileNode(fileRelativePath) { root ->
+        mutateFileNodeAsync(fileRelativePath, reinspect = true) { root ->
             JsonAstCodec.updateAtPath(root, jsonPath) { node ->
                 val arr = node as? JsonNode.Arr ?: return@updateAtPath node
                 JsonNode.Arr(arr.items.filterNot { (it as? JsonNode.Str)?.value == entryToRemove })
             }
         }
+    }
+
+    fun repairVrTurning(targetTurnMode: Long = 1L, resetComfortToggles: Boolean = true) {
+        val diagnostic = _uiState.value.inspected.turningIssue ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            mutationMutex.withLock {
+                val updatedFiles = H3vrCatalog.repairVrTurning(
+                    files = _uiState.value.loadedFiles,
+                    diagnostic = diagnostic,
+                    targetTurnMode = targetTurnMode,
+                    resetComfortToggles = resetComfortToggles
+                )
+                val inspected = H3vrSaveInspector.inspect(updatedFiles)
+                val modeName = if (targetTurnMode == 1L) "Snap Turn" else "Smooth Turn"
+                _uiState.update {
+                    it.copy(
+                        loadedFiles = updatedFiles,
+                        inspected = inspected,
+                        snackbarMessage = "Restored VR Turning to $modeName. Tap 'Save to Headset' to apply."
+                    )
+                }
+            }
+        }
+    }
+
+    fun unlockAllHubAlliesAndFashionMeat() {
+        applyUnlockBatch(
+            items = _uiState.value.inspected.merchants,
+            label = "HUB Allies & Fashion Meat",
+            injectAllies = true,
+            injectFreeplay = false,
+            injectUpgrades = false
+        )
+    }
+
+    fun unlockAllFreeplayLevels() {
+        applyUnlockBatch(
+            items = _uiState.value.inspected.freeplayLevels,
+            label = "Facility Freeplay Levels",
+            injectAllies = false,
+            injectFreeplay = true,
+            injectUpgrades = false
+        )
+    }
+
+    fun maxAllUpgradrUpgrades() {
+        applyUnlockBatch(
+            items = _uiState.value.inspected.upgrades,
+            label = "UPGRADR Upgrades",
+            injectAllies = false,
+            injectFreeplay = false,
+            injectUpgrades = true
+        )
     }
 
     fun unlockAllInCategory(category: UnlockCategory) {
@@ -425,79 +697,203 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             UnlockCategory.SPAWNR_RECIPE -> _uiState.value.inspected.spawnrRecipes
             UnlockCategory.OTHER_FLAG -> _uiState.value.inspected.otherFlags
         }
-        applyUnlockBatch(items, label = "category")
+        applyUnlockBatch(
+            items = items,
+            label = category.name.lowercase().replace('_', ' '),
+            injectAllies = category == UnlockCategory.MERCHANT,
+            injectFreeplay = category == UnlockCategory.FREEPLAY_LEVEL,
+            injectUpgrades = category == UnlockCategory.UPGRADE
+        )
     }
 
     fun unlockEverythingInProfile() {
         val ins = _uiState.value.inspected
         val allItems = ins.freeplayLevels + ins.upgrades + ins.purchases +
             ins.gameProgress + ins.merchants + ins.loadouts + ins.spawnrRecipes
-        applyUnlockBatch(allItems, label = "profile")
+        applyUnlockBatch(
+            items = allItems,
+            label = "profile",
+            injectAllies = true,
+            injectFreeplay = true,
+            injectUpgrades = true
+        )
     }
 
-    private fun applyUnlockBatch(items: List<DetectedUnlockField>, label: String) {
+    private fun applyUnlockBatch(
+        items: List<DetectedUnlockField>,
+        label: String,
+        injectAllies: Boolean,
+        injectFreeplay: Boolean,
+        injectUpgrades: Boolean
+    ) {
         val toggles = items.filterIsInstance<DetectedUnlockField.BoolToggle>()
         val tiers = items.filterIsInstance<DetectedUnlockField.TierLevel>()
-        if (toggles.isEmpty() && tiers.isEmpty()) {
-            _uiState.update { it.copy(snackbarMessage = "No toggleable flags or upgrade tiers detected in this $label.") }
-            return
-        }
 
-        val updatedFiles = _uiState.value.loadedFiles.map { file ->
-            var nextRoot = file.root
-            for (t in toggles) {
-                if (t.fileRelativePath == file.relativePath) {
-                    nextRoot = JsonAstCodec.setAtPath(nextRoot, t.jsonPath, JsonNode.Bool(true))
+        viewModelScope.launch(Dispatchers.Default) {
+            mutationMutex.withLock {
+                val togglesByFile = toggles.groupBy { it.fileRelativePath }
+                val tiersByFile = tiers.groupBy { it.fileRelativePath }
+                var touchedTogglesOrTiers = 0
+                var workingFiles = _uiState.value.loadedFiles.map { file ->
+                    if (H3vrSaveInspector.isSettingsOrConfigFile(file.relativePath)) {
+                        return@map file
+                    }
+                    val fileToggles = togglesByFile[file.relativePath].orEmpty()
+                    val fileTiers = tiersByFile[file.relativePath].orEmpty()
+                    if (fileToggles.isEmpty() && fileTiers.isEmpty()) return@map file
+
+                    var nextRoot = file.root
+                    var changed = false
+                    for (t in fileToggles) {
+                        val desiredBool = !t.inverted
+                        if (!t.unlocked) {
+                            nextRoot = JsonAstCodec.setAtPath(nextRoot, t.jsonPath, JsonNode.Bool(desiredBool))
+                            changed = true
+                            touchedTogglesOrTiers++
+                        }
+                    }
+                    for (tier in fileTiers) {
+                        if (tier.level < tier.maxSuggested) {
+                            nextRoot = JsonAstCodec.setAtPath(nextRoot, tier.jsonPath, JsonNode.Num.ofLong(tier.maxSuggested))
+                            changed = true
+                            touchedTogglesOrTiers++
+                        }
+                    }
+                    if (changed) file.copy(root = nextRoot, isDirty = true) else file
+                }
+
+                var injectedTotal = 0
+                var catalogUpgradedTotal = 0
+
+                if (injectAllies) {
+                    val res = H3vrCatalog.injectAllHubAllies(workingFiles)
+                    workingFiles = res.updatedFiles
+                    injectedTotal += res.injectedCount
+                    catalogUpgradedTotal += res.upgradedCount
+                }
+                if (injectFreeplay) {
+                    val res = H3vrCatalog.injectAllFreeplayLevels(workingFiles)
+                    workingFiles = res.updatedFiles
+                    injectedTotal += res.injectedCount
+                    catalogUpgradedTotal += res.upgradedCount
+                }
+                if (injectUpgrades) {
+                    val res = H3vrCatalog.injectAndMaxUpgradrUpgrades(workingFiles)
+                    workingFiles = res.updatedFiles
+                    injectedTotal += res.injectedCount
+                    catalogUpgradedTotal += res.upgradedCount
+                }
+
+                val totalModified = touchedTogglesOrTiers + injectedTotal + catalogUpgradedTotal
+                val inspected = H3vrSaveInspector.inspect(workingFiles)
+                val statusMsg = if (totalModified == 0) {
+                    "All detected $label entries are already unlocked & maxed."
+                } else if (injectedTotal > 0) {
+                    "Unlocked/maxed $totalModified item(s) (+$injectedTotal missing IDs injected; VR settings untouched)."
+                } else {
+                    "Unlocked & maxed $totalModified item(s) (VR turning & CONFIGUR settings untouched)."
+                }
+                _uiState.update {
+                    it.copy(
+                        loadedFiles = workingFiles,
+                        inspected = inspected,
+                        snackbarMessage = statusMsg
+                    )
                 }
             }
-            for (tier in tiers) {
-                if (tier.fileRelativePath == file.relativePath && tier.level < tier.maxSuggested) {
-                    nextRoot = JsonAstCodec.setAtPath(nextRoot, tier.jsonPath, JsonNode.Num.ofLong(tier.maxSuggested))
-                }
-            }
-            file.copy(root = nextRoot)
         }
-        commitLoadedFiles(updatedFiles, snackbar = "Unlocked & maxed ${toggles.size + tiers.size} item(s)")
     }
 
     fun updateJsonNode(fileRelativePath: String, jsonPath: JsonPath, newNode: JsonNode) {
-        mutateFileNode(fileRelativePath) { root ->
+        mutateFileNodeAsync(fileRelativePath, reinspect = true) { root ->
             JsonAstCodec.setAtPath(root, jsonPath, newNode)
         }
     }
 
-    fun applyRawJson(fileRelativePath: String, rawText: String): String? {
-        return try {
-            val parsed = JsonAstCodec.parse(rawText)
-            mutateFileNode(fileRelativePath) { parsed }
-            _uiState.update { it.copy(snackbarMessage = "Applied JSON edits to $fileRelativePath") }
-            null
-        } catch (e: Exception) {
-            e.message ?: "Invalid JSON syntax"
+    fun applyRawJsonAsync(
+        fileRelativePath: String,
+        rawText: String,
+        onResult: (error: String?) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val error = try {
+                val parsed = JsonAstCodec.parse(rawText)
+                mutationMutex.withLock {
+                    val updatedFiles = _uiState.value.loadedFiles.map { file ->
+                        if (file.relativePath == fileRelativePath) {
+                            file.copy(root = parsed, isDirty = true)
+                        } else {
+                            file
+                        }
+                    }
+                    val inspected = H3vrSaveInspector.inspect(updatedFiles)
+                    _uiState.update {
+                        it.copy(
+                            loadedFiles = updatedFiles,
+                            inspected = inspected,
+                            snackbarMessage = "Applied JSON edits to $fileRelativePath"
+                        )
+                    }
+                }
+                null
+            } catch (e: Exception) {
+                e.message ?: "Invalid JSON syntax"
+            }
+            withContext(Dispatchers.Main) {
+                onResult(error)
+            }
         }
     }
 
     fun revertFile(fileRelativePath: String) {
-        val updated = _uiState.value.loadedFiles.map { file ->
-            if (file.relativePath == fileRelativePath) file.copy(root = file.originalRoot) else file
+        viewModelScope.launch(Dispatchers.Default) {
+            mutationMutex.withLock {
+                val updated = _uiState.value.loadedFiles.map { file ->
+                    if (file.relativePath == fileRelativePath) {
+                        file.copy(root = file.originalRoot, isDirty = false)
+                    } else {
+                        file
+                    }
+                }
+                val inspected = H3vrSaveInspector.inspect(updated)
+                _uiState.update {
+                    it.copy(
+                        loadedFiles = updated,
+                        inspected = inspected,
+                        snackbarMessage = "Reverted $fileRelativePath"
+                    )
+                }
+            }
         }
-        commitLoadedFiles(updated, snackbar = "Reverted $fileRelativePath")
     }
 
     fun revertAllChanges() {
-        val updated = _uiState.value.loadedFiles.map { it.copy(root = it.originalRoot) }
-        commitLoadedFiles(updated, snackbar = "Reverted all unsaved edits")
+        viewModelScope.launch(Dispatchers.Default) {
+            mutationMutex.withLock {
+                val updated = _uiState.value.loadedFiles.map {
+                    it.copy(root = it.originalRoot, isDirty = false)
+                }
+                val inspected = H3vrSaveInspector.inspect(updated)
+                _uiState.update {
+                    it.copy(
+                        loadedFiles = updated,
+                        inspected = inspected,
+                        snackbarMessage = "Reverted all unsaved edits"
+                    )
+                }
+            }
+        }
     }
 
     fun saveDirtyFiles() {
-        val state = _uiState.value
-        val dirtyFiles = state.loadedFiles.filter { it.isDirty }
-        if (dirtyFiles.isEmpty()) {
-            _uiState.update { it.copy(snackbarMessage = "No unsaved changes to write.") }
-            return
-        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val state = mutationMutex.withLock { _uiState.value }
+            val dirtyFiles = state.loadedFiles.filter { it.isDirty }
+            if (dirtyFiles.isEmpty()) {
+                _uiState.update { it.copy(snackbarMessage = "No unsaved changes to write.") }
+                return@launch
+            }
 
-        viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, busyMessage = "Compressing & writing .json.gz saves...", errorMessage = null) }
             try {
                 if (state.autoBackupBeforeSave && state.activeProfile != null && state.allEntries.isNotEmpty()) {
@@ -521,14 +917,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     if (newSize != null) {
                         file.copy(
                             originalRoot = file.root,
-                            rawByteSize = newSize
+                            rawByteSize = newSize,
+                            isDirty = false
                         )
                     } else {
                         file
                     }
                 }
                 val backups = backupVault.listBackups()
-                val inspected = H3vrSaveInspector.inspect(updatedFiles)
+                val inspected = withContext(Dispatchers.Default) {
+                    H3vrSaveInspector.inspect(updatedFiles)
+                }
                 _uiState.update {
                     it.copy(
                         loadedFiles = updatedFiles,
@@ -558,7 +957,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(snackbarMessage = "No save files loaded to back up.") }
             return
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isBusy = true, busyMessage = "Packing profile snapshot...", errorMessage = null) }
             try {
                 val created = backupVault.createSnapshot(
@@ -599,7 +998,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isBusy = true, busyMessage = "Restoring '${snapshot.label}'...", errorMessage = null) }
             try {
                 if (state.allEntries.isNotEmpty()) {
@@ -615,7 +1014,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 val filesToWrite = backupVault.readSnapshotContents(snapshot)
                 val restoredCount = safRepository.restoreFilesToProfile(profile, filesToWrite)
                 val reloaded = safRepository.loadProfile(profile)
-                val inspected = H3vrSaveInspector.inspect(reloaded.editableFiles)
+                val inspected = withContext(Dispatchers.Default) {
+                    H3vrSaveInspector.inspect(reloaded.editableFiles)
+                }
                 val backups = backupVault.listBackups()
 
                 _uiState.update {
@@ -643,7 +1044,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteSnapshot(snapshot: BackupSnapshot) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             runCatching { backupVault.deleteSnapshot(snapshot) }
             val backups = runCatching { backupVault.listBackups() }.getOrDefault(emptyList())
             _uiState.update {
@@ -656,7 +1057,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun exportSnapshot(snapshot: BackupSnapshot, destinationUri: Uri) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isBusy = true, busyMessage = "Exporting ZIP archive...") }
             try {
                 backupVault.exportSnapshot(snapshot, destinationUri)
@@ -683,7 +1084,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val active = _uiState.value.activeProfile
         val targetId = active?.id ?: "Profile0"
         val targetTitle = active?.displayTitle ?: "Imported Profile"
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isBusy = true, busyMessage = "Importing ZIP backup...") }
             try {
                 val imported = backupVault.importSnapshot(sourceUri, targetId, targetTitle)
@@ -710,9 +1111,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun exportDecompressedJson(fileRelativePath: String, destinationUri: Uri) {
         val file = _uiState.value.loadedFiles.firstOrNull { it.relativePath == fileRelativePath } ?: return
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             try {
-                val prettyJson = JsonAstCodec.serialize(file.root, pretty = true)
+                val prettyJson = withContext(Dispatchers.Default) {
+                    JsonAstCodec.serialize(file.root, pretty = true)
+                }
                 safRepository.exportBytes(destinationUri, prettyJson.toByteArray(StandardCharsets.UTF_8))
                 _uiState.update { it.copy(snackbarMessage = "Exported formatted JSON for ${file.displayName}") }
             } catch (e: Exception) {
@@ -724,7 +1127,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun autoDetectSavesInternal(
         preferredProfileId: String?,
         userInitiated: Boolean
-    ): Boolean {
+    ): Boolean = autoDetectMutex.withLock {
         _uiState.update {
             it.copy(
                 isBusy = true,
@@ -835,7 +1238,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             preferences.setLastProfileId(chosen.id)
 
             val bundle = safRepository.loadProfile(chosen)
-            val inspected = H3vrSaveInspector.inspect(bundle.editableFiles)
+            val inspected = withContext(Dispatchers.Default) {
+                H3vrSaveInspector.inspect(bundle.editableFiles)
+            }
             val backups = backupVault.listBackups()
 
             _uiState.update {
@@ -880,7 +1285,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     ): Boolean {
         _uiState.update { it.copy(isBusy = true, busyMessage = "Loading headset profiles...", errorMessage = null) }
         return try {
-            val profiles = safRepository.discoverProfilesFromLocalDir(directory)
+            val profiles = withContext(Dispatchers.IO) {
+                safRepository.discoverProfilesFromLocalDir(directory)
+            }
             if (profiles.isEmpty()) {
                 _uiState.update { it.copy(isBusy = false, busyMessage = "") }
                 return false
@@ -889,7 +1296,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             preferences.setLastProfileId(chosen.id)
 
             val bundle = safRepository.loadProfile(chosen)
-            val inspected = H3vrSaveInspector.inspect(bundle.editableFiles)
+            val inspected = withContext(Dispatchers.Default) {
+                H3vrSaveInspector.inspect(bundle.editableFiles)
+            }
             val backups = backupVault.listBackups()
 
             _uiState.update {
@@ -939,7 +1348,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             preferences.setLastProfileId(chosen.id)
 
             val bundle = safRepository.loadProfile(chosen)
-            val inspected = H3vrSaveInspector.inspect(bundle.editableFiles)
+            val inspected = withContext(Dispatchers.Default) {
+                H3vrSaveInspector.inspect(bundle.editableFiles)
+            }
             val backups = backupVault.listBackups()
 
             _uiState.update {
@@ -980,7 +1391,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(isBusy = true, busyMessage = "Decompressing .json.gz...", errorMessage = null) }
         return try {
             val bundle = safRepository.loadSingleFile(uri)
-            val inspected = H3vrSaveInspector.inspect(bundle.editableFiles)
+            val inspected = withContext(Dispatchers.Default) {
+                H3vrSaveInspector.inspect(bundle.editableFiles)
+            }
             val backups = backupVault.listBackups()
             _uiState.update {
                 it.copy(
@@ -1020,7 +1433,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(isBusy = true, busyMessage = "Loading ${profile.displayTitle}...", errorMessage = null) }
         try {
             val bundle = safRepository.loadProfile(profile)
-            val inspected = H3vrSaveInspector.inspect(bundle.editableFiles)
+            val inspected = withContext(Dispatchers.Default) {
+                H3vrSaveInspector.inspect(bundle.editableFiles)
+            }
             _uiState.update {
                 it.copy(
                     activeProfile = profile,
@@ -1044,25 +1459,32 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun mutateFileNode(fileRelativePath: String, transform: (JsonNode) -> JsonNode) {
-        val updatedFiles = _uiState.value.loadedFiles.map { file ->
-            if (file.relativePath == fileRelativePath) {
-                file.copy(root = transform(file.root))
-            } else {
-                file
+    private fun mutateFileNodeAsync(
+        fileRelativePath: String,
+        reinspect: Boolean,
+        transform: (JsonNode) -> JsonNode
+    ) {
+        viewModelScope.launch(Dispatchers.Default) {
+            mutationMutex.withLock {
+                val updatedFiles = _uiState.value.loadedFiles.map { file ->
+                    if (file.relativePath == fileRelativePath) {
+                        file.copy(root = transform(file.root), isDirty = true)
+                    } else {
+                        file
+                    }
+                }
+                if (reinspect) {
+                    val inspected = H3vrSaveInspector.inspect(updatedFiles)
+                    _uiState.update {
+                        it.copy(
+                            loadedFiles = updatedFiles,
+                            inspected = inspected
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(loadedFiles = updatedFiles) }
+                }
             }
-        }
-        commitLoadedFiles(updatedFiles, snackbar = null)
-    }
-
-    private fun commitLoadedFiles(updatedFiles: List<LoadedSaveFile>, snackbar: String?) {
-        val inspected = H3vrSaveInspector.inspect(updatedFiles)
-        _uiState.update {
-            it.copy(
-                loadedFiles = updatedFiles,
-                inspected = inspected,
-                snackbarMessage = snackbar ?: it.snackbarMessage
-            )
         }
     }
 
@@ -1077,4 +1499,63 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         parts.add("$fileCount files")
         return parts.joinToString(" • ")
     }
+}
+
+private fun InspectedProfileData.patchNumeric(targetId: String, newValue: Double): InspectedProfileData {
+    fun List<DetectedNumericField>.patch() =
+        if (any { it.id == targetId }) map { if (it.id == targetId) it.copy(value = newValue) else it } else this
+    return copy(
+        currencies = currencies.patch(),
+        resources = resources.patch(),
+        progression = progression.patch()
+    )
+}
+
+private fun InspectedProfileData.findBoolToggle(targetId: String): DetectedUnlockField.BoolToggle? {
+    val all = freeplayLevels + upgrades + purchases + gameProgress + merchants + loadouts + spawnrRecipes + otherFlags
+    return all.firstOrNull { it.id == targetId } as? DetectedUnlockField.BoolToggle
+}
+
+private fun InspectedProfileData.patchBool(targetId: String, unlocked: Boolean): InspectedProfileData {
+    fun List<DetectedUnlockField>.patch() =
+        if (any { it.id == targetId }) {
+            map { if (it.id == targetId && it is DetectedUnlockField.BoolToggle) it.copy(unlocked = unlocked) else it }
+        } else {
+            this
+        }
+    return copy(
+        freeplayLevels = freeplayLevels.patch(),
+        upgrades = upgrades.patch(),
+        purchases = purchases.patch(),
+        gameProgress = gameProgress.patch(),
+        merchants = merchants.patch(),
+        loadouts = loadouts.patch(),
+        spawnrRecipes = spawnrRecipes.patch(),
+        otherFlags = otherFlags.patch()
+    )
+}
+
+private fun InspectedProfileData.patchTier(targetId: String, level: Long): InspectedProfileData {
+    fun List<DetectedUnlockField>.patch() =
+        if (any { it.id == targetId }) {
+            map {
+                if (it.id == targetId && it is DetectedUnlockField.TierLevel) {
+                    it.copy(level = level, maxSuggested = maxOf(it.maxSuggested, level))
+                } else {
+                    it
+                }
+            }
+        } else {
+            this
+        }
+    return copy(
+        freeplayLevels = freeplayLevels.patch(),
+        upgrades = upgrades.patch(),
+        purchases = purchases.patch(),
+        gameProgress = gameProgress.patch(),
+        merchants = merchants.patch(),
+        loadouts = loadouts.patch(),
+        spawnrRecipes = spawnrRecipes.patch(),
+        otherFlags = otherFlags.patch()
+    )
 }

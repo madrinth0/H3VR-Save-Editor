@@ -15,6 +15,7 @@ import com.example.data.shizuku.ShizukuBridge
 import com.example.data.shizuku.ShizukuStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -459,9 +460,18 @@ class SafSaveRepository(
         )
 
         for (entry in sortedEntries) {
+            yield()
             if (isSaveFileName(entry.displayName)) {
+                if (entry.sizeBytes > MAX_EDITABLE_FILE_BYTES) {
+                    warnings.add("${entry.relativePath}: Skipped large archive (${entry.sizeBytes / (1024 * 1024)} MB)")
+                    continue
+                }
                 try {
                     val bytes = readBytes(Uri.parse(entry.documentUriString))
+                    if (bytes.size > MAX_EDITABLE_FILE_BYTES) {
+                        warnings.add("${entry.relativePath}: Skipped large archive (${bytes.size / (1024 * 1024)} MB)")
+                        continue
+                    }
                     val decoded = GzipJsonCodec.decode(bytes)
                     editableFiles.add(
                         LoadedSaveFile(
@@ -473,7 +483,8 @@ class SafSaveRepository(
                             isGzipped = decoded.wasGzipped,
                             rawByteSize = decoded.rawByteSize,
                             decodedTextSize = decoded.decodedTextSize,
-                            originalPrettyPrinted = decoded.originalPrettyPrinted
+                            originalPrettyPrinted = decoded.originalPrettyPrinted,
+                            isDirty = false
                         )
                     )
                 } catch (e: Exception) {
@@ -778,6 +789,7 @@ class SafSaveRepository(
 
     companion object {
         const val SCHEME_SHIZUKU = "shizuku"
+        private const val MAX_EDITABLE_FILE_BYTES = 8 * 1024 * 1024 // 8 MB safety ceiling per save file
         private val PROFILE_REGEX = Regex("^profile(\\d+)$", RegexOption.IGNORE_CASE)
 
         fun buildShizukuUri(absolutePath: String): String {

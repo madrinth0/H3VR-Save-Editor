@@ -194,4 +194,152 @@ class H3vrSaveCodecTest {
         assertTrue(inspected.gameProgress.any { it is DetectedUnlockField.TierLevel && it.level == 1L })
         assertTrue(inspected.totalProgressFields >= 12)
     }
+
+    @Test
+    fun inspectorProtectsVrTurningAndConfigurSettingsAndDetectsBrokenTurnMode() {
+        val configurJson = """
+            {
+              "TurnMode": 5,
+              "TeleportMode": 1,
+              "SmoothLocomotion": true,
+              "TurnIncrement": 45,
+              "CrouchToggle": true,
+              "SprintToggle": true,
+              "SeatedMode": true,
+              "Vignette": false
+            }
+        """.trimIndent()
+
+        val inlineProfileJson = """
+            {
+              "TurnMode": 1,
+              "SeatedMode": false,
+              "FreeplayUnlocked": false
+            }
+        """.trimIndent()
+
+        val configRoot = JsonAstCodec.parse(configurJson)
+        val profileRoot = JsonAstCodec.parse(inlineProfileJson)
+
+        val files = listOf(
+            LoadedSaveFile(
+                relativePath = "footlong.base/ConfigurSettings.json.gz",
+                displayName = "ConfigurSettings.json.gz",
+                documentUriString = "shizuku:///test/ConfigurSettings.json.gz",
+                root = configRoot,
+                originalRoot = configRoot,
+                isGzipped = true,
+                rawByteSize = 120,
+                decodedTextSize = configurJson.length,
+                originalPrettyPrinted = true
+            ),
+            LoadedSaveFile(
+                relativePath = "footlong.base/Profile.json.gz",
+                displayName = "Profile.json.gz",
+                documentUriString = "shizuku:///test/Profile.json.gz",
+                root = profileRoot,
+                originalRoot = profileRoot,
+                isGzipped = true,
+                rawByteSize = 90,
+                decodedTextSize = inlineProfileJson.length,
+                originalPrettyPrinted = true
+            )
+        )
+
+        val inspected = H3vrSaveInspector.inspect(files)
+
+        // Settings file must be counted as protected and yield zero unlock/resource fields
+        assertEquals(1, inspected.protectedSettingsFileCount)
+        assertEquals(1, inspected.freeplayLevels.size)
+        assertEquals("Freeplay Unlocked", inspected.freeplayLevels.first().label)
+        assertEquals(0, inspected.otherFlags.size)
+
+        // Broken TurnMode == 5 must be surfaced as a read-only diagnostic and repairable
+        val issue = inspected.turningIssue
+        assertTrue(issue != null)
+        assertEquals(5L, issue!!.currentTurnMode)
+        assertEquals(3, issue.suspiciousComfortFlags.size)
+
+        val repaired = com.example.data.codec.H3vrCatalog.repairVrTurning(
+            files = files,
+            diagnostic = issue,
+            targetTurnMode = 1L,
+            resetComfortToggles = true
+        )
+        val repairedConfig = repaired.first().root as JsonNode.Obj
+        assertEquals("1", (repairedConfig.entries["TurnMode"] as JsonNode.Num).raw)
+        assertEquals(false, (repairedConfig.entries["SeatedMode"] as JsonNode.Bool).value)
+        assertEquals(false, (repairedConfig.entries["CrouchToggle"] as JsonNode.Bool).value)
+        assertEquals(false, (repairedConfig.entries["SprintToggle"] as JsonNode.Bool).value)
+
+        // After repair, turningIssue must be cleared
+        assertEquals(null, H3vrSaveInspector.inspect(repaired).turningIssue)
+    }
+
+    @Test
+    fun catalogInjectsFashionMeatFacilityLevelsAndMaxesUpgradrToRealCaps() {
+        val saveJson = """
+            {
+              "Meat": 996499,
+              "Mustard": 996499,
+              "Metal": 996499,
+              "UpgradrEconomy": {
+                "ExtractCapacity": 5,
+                "MeatCapacity": 0
+              },
+              "UnlockedAllies": ["StarterMeat", "PocketMeat", "CannedMeat"],
+              "FreeplayLevels": ["facility_upper_reach", "facility_offices"]
+            }
+        """.trimIndent()
+
+        val root = JsonAstCodec.parse(saveJson)
+        val file = LoadedSaveFile(
+            relativePath = "footlong.base/Progression.json.gz",
+            displayName = "Progression.json.gz",
+            documentUriString = "shizuku:///test/Progression.json.gz",
+            root = root,
+            originalRoot = root,
+            isGzipped = true,
+            rawByteSize = 200,
+            decodedTextSize = saveJson.length,
+            originalPrettyPrinted = true
+        )
+
+        // Verify MeatCapacity is classified as UPGRADE (max 10), NOT as a raw resource!
+        val before = H3vrSaveInspector.inspect(listOf(file))
+        assertEquals(3, before.resources.size)
+        assertTrue(before.upgrades.any { it is DetectedUnlockField.TierLevel && it.label.contains("Meat Capacity") && it.maxSuggested == 10L })
+        assertTrue(before.upgrades.any { it is DetectedUnlockField.TierLevel && it.label.contains("Extract Capacity") && it.maxSuggested == 10L })
+
+        // Inject HUB Allies (including Fashion Meat & Hoarding Meat)
+        val alliesRes = com.example.data.codec.H3vrCatalog.injectAllHubAllies(listOf(file))
+        assertEquals(2, alliesRes.injectedCount)
+        val afterAlliesObj = alliesRes.updatedFiles.first().root as JsonNode.Obj
+        val alliesList = (afterAlliesObj.entries["UnlockedAllies"] as JsonNode.Arr).items.map { (it as JsonNode.Str).value }
+        assertTrue("FashionMeat" in alliesList)
+        assertTrue("HoardingMeat" in alliesList)
+        assertEquals(5, alliesList.size)
+
+        // Inject missing Facility Freeplay levels preserving snake_case + "facility_" prefix!
+        val freeplayRes = com.example.data.codec.H3vrCatalog.injectAllFreeplayLevels(alliesRes.updatedFiles)
+        assertEquals(4, freeplayRes.injectedCount)
+        val afterFreeplayObj = freeplayRes.updatedFiles.first().root as JsonNode.Obj
+        val freeplayList = (afterFreeplayObj.entries["FreeplayLevels"] as JsonNode.Arr).items.map { (it as JsonNode.Str).value }
+        assertTrue("facility_warehouses" in freeplayList)
+        assertTrue("facility_hubs" in freeplayList)
+        assertTrue("facility_stilts" in freeplayList)
+        assertTrue("facility_bridge" in freeplayList)
+        assertEquals(6, freeplayList.size)
+
+        // Inject & max UPGRADR upgrades to 10/10 and 5/5!
+        val upgradesRes = com.example.data.codec.H3vrCatalog.injectAndMaxUpgradrUpgrades(freeplayRes.updatedFiles)
+        val afterUpgradesObj = (upgradesRes.updatedFiles.first().root as JsonNode.Obj).entries["UpgradrEconomy"] as JsonNode.Obj
+        assertEquals("10", (afterUpgradesObj.entries["ExtractCapacity"] as JsonNode.Num).raw)
+        assertEquals("5", (afterUpgradesObj.entries["InventoryCapacity"] as JsonNode.Num).raw)
+        assertEquals("10", (afterUpgradesObj.entries["MeatCapacity"] as JsonNode.Num).raw)
+        assertEquals("10", (afterUpgradesObj.entries["MustardCapacity"] as JsonNode.Num).raw)
+        assertEquals("10", (afterUpgradesObj.entries["MetalCapacity"] as JsonNode.Num).raw)
+        assertEquals("10", (afterUpgradesObj.entries["RecyclerEfficiency"] as JsonNode.Num).raw)
+    }
 }
+

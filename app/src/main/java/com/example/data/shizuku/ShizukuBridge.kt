@@ -8,10 +8,14 @@ import android.os.IBinder
 import com.example.BuildConfig
 import com.example.shizuku.IH3vrFileService
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -39,12 +43,15 @@ data class ShizukuDirEntry(
  */
 class ShizukuBridge(private val context: Context) {
 
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val _status = MutableStateFlow(ShizukuStatus.NOT_RUNNING)
     val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
 
     @Volatile
     private var service: IH3vrFileService? = null
 
+    @Volatile
     private var pendingBind: CompletableDeferred<IH3vrFileService?>? = null
     private val bindMutex = Mutex()
     private var onPermissionResultCallback: ((Boolean) -> Unit)? = null
@@ -62,39 +69,43 @@ class ShizukuBridge(private val context: Context) {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            val svc = if (binder != null && binder.pingBinder()) {
-                IH3vrFileService.Stub.asInterface(binder)
-            } else {
-                null
+            bridgeScope.launch {
+                val svc = if (binder != null && runCatching { binder.pingBinder() }.getOrDefault(false)) {
+                    IH3vrFileService.Stub.asInterface(binder)
+                } else {
+                    null
+                }
+                service = svc
+                pendingBind?.complete(svc)
+                pendingBind = null
+                refreshStatus()
             }
-            service = svc
-            pendingBind?.complete(svc)
-            pendingBind = null
-            refreshStatus()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             service = null
             pendingBind?.complete(null)
             pendingBind = null
-            refreshStatus()
+            bridgeScope.launch { refreshStatus() }
         }
     }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        refreshStatus()
+        bridgeScope.launch { refreshStatus() }
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         service = null
-        refreshStatus()
+        bridgeScope.launch { refreshStatus() }
     }
 
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE) {
             val granted = grantResult == PackageManager.PERMISSION_GRANTED
-            refreshStatus()
-            onPermissionResultCallback?.invoke(granted)
+            bridgeScope.launch {
+                refreshStatus()
+                onPermissionResultCallback?.invoke(granted)
+            }
         }
     }
 
@@ -104,7 +115,7 @@ class ShizukuBridge(private val context: Context) {
             Shizuku.addBinderDeadListener(binderDeadListener)
             Shizuku.addRequestPermissionResultListener(permissionResultListener)
         }
-        refreshStatus()
+        bridgeScope.launch { refreshStatus() }
     }
 
     fun setOnPermissionResult(callback: (Boolean) -> Unit) {
@@ -116,6 +127,10 @@ class ShizukuBridge(private val context: Context) {
             context.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0)
             true
         }.getOrDefault(false)
+    }
+
+    suspend fun refreshStatusAsync(): ShizukuStatus = withContext(Dispatchers.IO) {
+        refreshStatus()
     }
 
     fun refreshStatus(): ShizukuStatus {
@@ -136,11 +151,11 @@ class ShizukuBridge(private val context: Context) {
         return next
     }
 
-    fun requestPermission(): Boolean {
+    suspend fun requestPermissionAsync(): Boolean = withContext(Dispatchers.IO) {
         val current = refreshStatus()
-        if (current == ShizukuStatus.READY) return true
-        if (current != ShizukuStatus.PERMISSION_REQUIRED) return false
-        return runCatching {
+        if (current == ShizukuStatus.READY) return@withContext true
+        if (current != ShizukuStatus.PERMISSION_REQUIRED) return@withContext false
+        runCatching {
             Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
             true
         }.getOrDefault(false)
@@ -160,11 +175,14 @@ class ShizukuBridge(private val context: Context) {
             pendingBind = deferred
             try {
                 Shizuku.bindUserService(userServiceArgs, serviceConnection)
+                withTimeoutOrNull(4_500L) { deferred.await() }
             } catch (_: Throwable) {
-                pendingBind = null
-                return@withLock null
+                null
+            } finally {
+                if (pendingBind === deferred) {
+                    pendingBind = null
+                }
             }
-            withTimeoutOrNull(6_000L) { deferred.await() }
         }
     }
 
@@ -237,6 +255,7 @@ class ShizukuBridge(private val context: Context) {
     }
 
     fun close() {
+        bridgeScope.cancel()
         runCatching {
             Shizuku.removeBinderReceivedListener(binderReceivedListener)
             Shizuku.removeBinderDeadListener(binderDeadListener)

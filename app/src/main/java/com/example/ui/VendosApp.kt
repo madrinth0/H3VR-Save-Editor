@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -83,6 +84,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.data.storage.BackupSnapshot
 import com.example.data.storage.SafSaveRepository
+import com.example.data.update.UpdateState
+import com.example.ui.components.AppUpdateBanner
+import com.example.ui.components.AppUpdateDialog
 import com.example.ui.components.QuestPathGuideDialog
 import com.example.ui.components.StatusBadgePill
 import com.example.ui.screens.BackupsScreen
@@ -125,6 +129,7 @@ fun VendosApp(
     }
 
     var showQuestGuide by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
     var viewingVaultWithoutConnection by remember { mutableStateOf(false) }
     var pendingExportSnapshot by remember { mutableStateOf<BackupSnapshot?>(null) }
     var pendingExportJsonFile by remember { mutableStateOf<String?>(null) }
@@ -266,6 +271,20 @@ fun VendosApp(
                                         Text("Connect")
                                     }
                                 }
+                                val hasPendingUpdate = state.updateState is UpdateState.UpdateAvailable ||
+                                    state.updateState is UpdateState.ReadyToInstall
+                                IconButton(
+                                    onClick = { showUpdateDialog = true },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("topbar_update_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SystemUpdateAlt,
+                                        contentDescription = stringResource(R.string.cd_check_updates),
+                                        tint = if (hasPendingUpdate) VendosAmber else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                                 IconButton(
                                     onClick = { showQuestGuide = true },
                                     modifier = Modifier
@@ -290,6 +309,26 @@ fun VendosApp(
                                 }
                             }
                         )
+
+                        // Auto-Update Banner (when a newer GitHub Release is available/downloading/ready)
+                        val showUpdateBanner = !state.updateBannerDismissed &&
+                            (state.updateState is UpdateState.UpdateAvailable ||
+                                state.updateState is UpdateState.Downloading ||
+                                state.updateState is UpdateState.ReadyToInstall)
+                        AnimatedVisibility(visible = showUpdateBanner) {
+                            AppUpdateBanner(
+                                updateState = state.updateState,
+                                onDownload = { release -> viewModel.downloadUpdate(release) },
+                                onInstall = { path ->
+                                    runCatching { context.startActivity(viewModel.buildInstallApkIntent(path)) }
+                                },
+                                onGrantInstallPermission = {
+                                    runCatching { context.startActivity(viewModel.buildUnknownSourcesIntent()) }
+                                },
+                                onOpenDetails = { showUpdateDialog = true },
+                                onDismiss = { viewModel.dismissUpdateBanner() }
+                            )
+                        }
 
                         // Profile Slot Switcher Bar when linked to SaveData
                         if (state.isConnected && state.profiles.isNotEmpty()) {
@@ -484,6 +523,12 @@ fun VendosApp(
                                         },
                                         onUnlockCategory = { cat -> viewModel.unlockAllInCategory(cat) },
                                         onUnlockEverything = { viewModel.unlockEverythingInProfile() },
+                                        onUnlockFashionMeatAndAllies = { viewModel.unlockAllHubAlliesAndFashionMeat() },
+                                        onUnlockAllFreeplayLevels = { viewModel.unlockAllFreeplayLevels() },
+                                        onMaxAllUpgradr = { viewModel.maxAllUpgradrUpgrades() },
+                                        onRepairVrTurning = { turnMode, resetComfort ->
+                                            viewModel.repairVrTurning(turnMode, resetComfort)
+                                        },
                                         onOpenInspector = { viewModel.selectTab(EditorTab.INSPECTOR) }
                                     )
 
@@ -503,6 +548,7 @@ fun VendosApp(
                                             viewModel.removeStringListEntry(file, path, entry)
                                         },
                                         onUnlockAll = { cat -> viewModel.unlockAllInCategory(cat) },
+                                        onUnlockFashionMeatAndAllies = { viewModel.unlockAllHubAlliesAndFashionMeat() },
                                         onOpenInspector = { viewModel.selectTab(EditorTab.INSPECTOR) }
                                     )
 
@@ -514,8 +560,8 @@ fun VendosApp(
                                         onUpdateNode = { file, path, node ->
                                             viewModel.updateJsonNode(file, path, node)
                                         },
-                                        onApplyRawJson = { file, raw ->
-                                            viewModel.applyRawJson(file, raw)
+                                        onApplyRawJson = { file, raw, onResult ->
+                                            viewModel.applyRawJsonAsync(file, raw, onResult)
                                         },
                                         onRevertFile = { file -> viewModel.revertFile(file) },
                                         onExportJson = { file ->
@@ -586,6 +632,27 @@ fun VendosApp(
                     onDismiss = { showQuestGuide = false },
                     onSelectFolder = launchFolderPicker,
                     onOpenSingleFile = launchSingleFilePicker
+                )
+            }
+
+            if (showUpdateDialog) {
+                AppUpdateDialog(
+                    currentVersionName = state.currentVersionName,
+                    currentVersionCode = state.currentVersionCode,
+                    repoSlug = state.updateRepoSlug,
+                    autoCheckUpdates = state.autoCheckUpdates,
+                    updateState = state.updateState,
+                    onRepoSlugChange = { viewModel.setUpdateRepoSlug(it) },
+                    onToggleAutoCheck = { viewModel.setAutoCheckUpdates(it) },
+                    onCheckNow = { viewModel.checkForUpdates(silent = false) },
+                    onDownload = { release -> viewModel.downloadUpdate(release) },
+                    onInstall = { path ->
+                        runCatching { context.startActivity(viewModel.buildInstallApkIntent(path)) }
+                    },
+                    onGrantInstallPermission = {
+                        runCatching { context.startActivity(viewModel.buildUnknownSourcesIntent()) }
+                    },
+                    onDismiss = { showUpdateDialog = false }
                 )
             }
         }

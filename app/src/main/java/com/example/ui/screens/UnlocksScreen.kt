@@ -21,6 +21,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -33,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +75,7 @@ fun UnlocksScreen(
     onAddStringEntry: (fileRelativePath: String, jsonPath: JsonPath, newEntry: String) -> Unit,
     onRemoveStringEntry: (fileRelativePath: String, jsonPath: JsonPath, entryToRemove: String) -> Unit,
     onUnlockAll: (UnlockCategory) -> Unit,
+    onUnlockFashionMeatAndAllies: () -> Unit,
     onOpenInspector: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -104,6 +108,46 @@ fun UnlocksScreen(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (fileCount > 0) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                    border = BorderStroke(1.dp, VendosAmber.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "HUB Allies & Fashion Meat",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Unlocks Starter Meat, Fashion Meat (gloves & preorder cosmetics), Pocket Meat, Canned Meat, and Hoarding Meat in your HUB.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Button(
+                            onClick = onUnlockFashionMeatAndAllies,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("unlock_fashion_meat_hub_button")
+                        ) {
+                            Icon(Icons.Rounded.Storefront, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Unlock All 5")
+                        }
+                    }
+                }
+            }
+        }
+
         if (totalDetected == 0) {
             item {
                 EmptyDetectionCard(
@@ -360,20 +404,29 @@ internal fun UnlockFieldCard(
                             Icon(Icons.Rounded.Add, contentDescription = "Increase level")
                         }
                         FilledTonalButton(
-                            onClick = { onUpdateTier(item.fileRelativePath, item.jsonPath, maxOf(item.maxSuggested, item.level + 5L)) },
+                            onClick = {
+                                val target = if (item.level < item.maxSuggested) item.maxSuggested else item.level + 5L
+                                onUpdateTier(item.fileRelativePath, item.jsonPath, target)
+                            },
                             modifier = Modifier.heightIn(min = 48.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp)
                         ) {
-                            Text("Max")
+                            Text(if (item.level < item.maxSuggested) "Max (${item.maxSuggested})" else "+5")
                         }
                     }
                 }
             }
 
             is DetectedUnlockField.StringList -> {
+                var expanded by remember(item.id) { mutableStateOf(false) }
                 val visibleEntries = remember(item.entries, queryLower) {
                     if (queryLower.isEmpty()) item.entries
                     else item.entries.filter { it.lowercase(Locale.US).contains(queryLower) }
+                }
+                val maxInitialChips = 36
+                val displayedEntries = remember(visibleEntries, expanded) {
+                    if (expanded || visibleEntries.size <= maxInitialChips) visibleEntries
+                    else visibleEntries.take(maxInitialChips)
                 }
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -418,7 +471,7 @@ internal fun UnlockFieldCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            visibleEntries.forEach { entry ->
+                            displayedEntries.forEach { entry ->
                                 InputChip(
                                     selected = true,
                                     onClick = { onRemoveEntry(item.fileRelativePath, item.jsonPath, entry) },
@@ -436,6 +489,17 @@ internal fun UnlockFieldCard(
                                         )
                                     },
                                     modifier = Modifier.heightIn(min = 48.dp)
+                                )
+                            }
+                        }
+                        if (visibleEntries.size > maxInitialChips) {
+                            TextButton(
+                                onClick = { expanded = !expanded },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text(
+                                    if (expanded) "Show fewer entries"
+                                    else "Show all ${visibleEntries.size} entries (+${visibleEntries.size - maxInitialChips} more)"
                                 )
                             }
                         }

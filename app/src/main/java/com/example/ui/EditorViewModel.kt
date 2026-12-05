@@ -14,6 +14,8 @@ import com.example.data.codec.JsonPath
 import com.example.data.codec.LoadedSaveFile
 import com.example.data.codec.NumericCategory
 import com.example.data.codec.UnlockCategory
+import com.example.data.shizuku.ShizukuBridge
+import com.example.data.shizuku.ShizukuStatus
 import com.example.data.storage.AutoDetectResult
 import com.example.data.storage.BackupSnapshot
 import com.example.data.storage.BackupVaultRepository
@@ -21,13 +23,13 @@ import com.example.data.storage.EditorPreferences
 import com.example.data.storage.ProfileDescriptor
 import com.example.data.storage.RawProfileEntry
 import com.example.data.storage.SafSaveRepository
-import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import java.nio.charset.StandardCharsets
 
 enum class EditorTab {
@@ -44,8 +46,10 @@ data class EditorUiState(
     val linkedTreeUri: String? = null,
     val linkedSingleFileUri: String? = null,
     val linkedLocalPath: String? = null,
+    val linkedShizukuPath: String? = null,
+    val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
+    val hasAllFilesAccess: Boolean = false,
     val autoDetectStatus: String? = null,
-    val scopedStorageBlocked: Boolean = false,
     val profiles: List<ProfileDescriptor> = emptyList(),
     val activeProfile: ProfileDescriptor? = null,
     val loadedFiles: List<LoadedSaveFile> = emptyList(),
@@ -70,7 +74,8 @@ data class EditorUiState(
 
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
-    val safRepository = SafSaveRepository(application.applicationContext)
+    private val shizukuBridge = ShizukuBridge(application.applicationContext)
+    val safRepository = SafSaveRepository(application.applicationContext, shizukuBridge)
     private val backupVault = BackupVaultRepository(application.applicationContext, safRepository)
     private val preferences = EditorPreferences(application.applicationContext)
 
@@ -78,25 +83,49 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
     init {
+        // Observe live Shizuku binder / permission changes
+        viewModelScope.launch {
+            shizukuBridge.status.collect { status ->
+                _uiState.update { it.copy(shizukuStatus = status) }
+                if (status == ShizukuStatus.READY && !_uiState.value.isConnected && !_uiState.value.isBusy) {
+                    autoDetectSavesInternal(preferredProfileId = null, userInitiated = false)
+                }
+            }
+        }
+
+        shizukuBridge.setOnPermissionResult { granted ->
+            if (granted) {
+                autoDetectSaves()
+            } else {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Shizuku permission was denied. Tap 'Connect via Shizuku' to retry.")
+                }
+            }
+        }
+
         viewModelScope.launch {
             val settings = preferences.settingsFlow.first()
             val backups = runCatching { backupVault.listBackups() }.getOrDefault(emptyList())
+            val shizukuNow = shizukuBridge.refreshStatus()
+            val allFilesNow = safRepository.hasAllFilesAccess()
+
             _uiState.update {
                 it.copy(
                     autoBackupBeforeSave = settings.autoBackupBeforeSave,
                     darkTheme = settings.darkTheme,
-                    backups = backups
+                    backups = backups,
+                    shizukuStatus = shizukuNow,
+                    hasAllFilesAccess = allFilesNow
                 )
             }
 
+            // Always try Shizuku / direct headset auto-detect first so user never has to pick anything!
             var loaded = false
-            if (!settings.linkedTreeUri.isNullOrBlank()) {
-                loaded = loadLinkedTreeInternal(
-                    uri = Uri.parse(settings.linkedTreeUri),
-                    preferredProfileId = settings.lastProfileId,
-                    silentOnPermissionLoss = true
-                )
-            } else if (!settings.linkedLocalPath.isNullOrBlank()) {
+            if (shizukuNow == ShizukuStatus.READY) {
+                loaded = autoDetectSavesInternal(preferredProfileId = settings.lastProfileId, userInitiated = false)
+            }
+
+            if (!loaded && !settings.linkedLocalPath.isNullOrBlank()) {
                 val localDir = File(settings.linkedLocalPath)
                 if (localDir.exists() && localDir.canRead()) {
                     loaded = loadLocalDirectoryInternal(
@@ -106,7 +135,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         silent = true
                     )
                 }
-            } else if (!settings.linkedSingleFileUri.isNullOrBlank()) {
+            }
+
+            if (!loaded && !settings.linkedTreeUri.isNullOrBlank()) {
+                loaded = loadLinkedTreeInternal(
+                    uri = Uri.parse(settings.linkedTreeUri),
+                    preferredProfileId = settings.lastProfileId,
+                    silentOnPermissionLoss = true
+                )
+            }
+
+            if (!loaded && !settings.linkedSingleFileUri.isNullOrBlank()) {
                 loaded = loadSingleFileInternal(
                     uri = Uri.parse(settings.linkedSingleFileUri),
                     silentOnPermissionLoss = true
@@ -115,6 +154,62 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
             if (!loaded) {
                 autoDetectSavesInternal(preferredProfileId = settings.lastProfileId, userInitiated = false)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        shizukuBridge.close()
+    }
+
+    /**
+     * Called when the activity resumes (e.g. after returning from All Files Access settings
+     * or after starting the Shizuku service on the headset).
+     */
+    fun onAppResumed() {
+        val shizukuNow = shizukuBridge.refreshStatus()
+        val allFilesNow = safRepository.hasAllFilesAccess()
+        val prev = _uiState.value
+        val newlyGranted = (!prev.hasAllFilesAccess && allFilesNow) ||
+            (prev.shizukuStatus != ShizukuStatus.READY && shizukuNow == ShizukuStatus.READY)
+
+        _uiState.update {
+            it.copy(
+                shizukuStatus = shizukuNow,
+                hasAllFilesAccess = allFilesNow
+            )
+        }
+
+        if ((!prev.isConnected && newlyGranted) || (!prev.isConnected && shizukuNow == ShizukuStatus.READY)) {
+            autoDetectSaves()
+        }
+    }
+
+    fun requestShizukuOrLoad() {
+        when (shizukuBridge.refreshStatus()) {
+            ShizukuStatus.READY -> autoDetectSaves()
+            ShizukuStatus.PERMISSION_REQUIRED -> {
+                val requested = shizukuBridge.requestPermission()
+                if (!requested) {
+                    _uiState.update {
+                        it.copy(errorMessage = "Could not launch Shizuku permission prompt. Open Shizuku on your headset and ensure it is running.")
+                    }
+                }
+            }
+            ShizukuStatus.NOT_RUNNING -> {
+                _uiState.update {
+                    it.copy(
+                        autoDetectStatus = "Shizuku is installed but not running yet. Open Shizuku on your headset, start it via Wireless Debugging, then return here — VendOS Editor will connect automatically."
+                    )
+                }
+            }
+            ShizukuStatus.NOT_INSTALLED -> {
+                _uiState.update {
+                    it.copy(
+                        autoDetectStatus = "Shizuku is not installed on this headset. Sideload Shizuku (or grant All Files Access below) so VendOS Editor can directly read Android/data/com.rustltd.h3vr2/files/SaveData/."
+                    )
+                }
             }
         }
     }
@@ -184,6 +279,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     linkedTreeUri = null,
                     linkedSingleFileUri = null,
                     linkedLocalPath = null,
+                    linkedShizukuPath = null,
                     profiles = emptyList(),
                     activeProfile = null,
                     loadedFiles = emptyList(),
@@ -209,7 +305,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun reloadActiveSource() {
         val state = _uiState.value
         viewModelScope.launch {
-            if (state.isSingleFileMode && !state.linkedSingleFileUri.isNullOrBlank()) {
+            if (!state.linkedShizukuPath.isNullOrBlank()) {
+                loadShizukuDirectoryInternal(
+                    path = state.linkedShizukuPath,
+                    label = state.linkedLabel.ifBlank { "H3VR2 • Shizuku" },
+                    preferredProfileId = state.activeProfile?.id,
+                    silent = false
+                )
+            } else if (state.isSingleFileMode && !state.linkedSingleFileUri.isNullOrBlank()) {
                 loadSingleFileInternal(Uri.parse(state.linkedSingleFileUri), silentOnPermissionLoss = false)
             } else if (!state.linkedLocalPath.isNullOrBlank()) {
                 loadLocalDirectoryInternal(
@@ -371,7 +474,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, busyMessage = "Compressing & writing .json.gz saves...", errorMessage = null) }
             try {
-                // Automatic safety checkpoint before writing edits to headset storage
                 if (state.autoBackupBeforeSave && state.activeProfile != null && state.allEntries.isNotEmpty()) {
                     backupVault.createSnapshot(
                         profile = state.activeProfile,
@@ -466,7 +568,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val profile = state.activeProfile
         if (profile == null || state.isSingleFileMode) {
             _uiState.update {
-                it.copy(errorMessage = "Link your SaveData or Profile folder first to restore a full snapshot.")
+                it.copy(errorMessage = "Connect via Shizuku or a SaveData folder first to restore a full snapshot.")
             }
             return
         }
@@ -474,7 +576,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, busyMessage = "Restoring '${snapshot.label}'...", errorMessage = null) }
             try {
-                // Take safety backup before overwriting current profile
                 if (state.allEntries.isNotEmpty()) {
                     backupVault.createSnapshot(
                         profile = profile,
@@ -597,7 +698,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun autoDetectSavesInternal(
         preferredProfileId: String?,
         userInitiated: Boolean
-    ) {
+    ): Boolean {
         _uiState.update {
             it.copy(
                 isBusy = true,
@@ -605,7 +706,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 errorMessage = null
             )
         }
-        when (val result = safRepository.autoDetectH3vrSaves()) {
+        return when (val result = safRepository.autoDetectH3vrSaves()) {
+            is AutoDetectResult.FoundShizukuDirectory -> {
+                val ok = loadShizukuDirectoryInternal(
+                    path = result.path,
+                    label = result.label,
+                    preferredProfileId = preferredProfileId,
+                    silent = !userInitiated
+                )
+                if (ok) {
+                    _uiState.update {
+                        it.copy(
+                            autoDetectStatus = "Auto-connected via Shizuku to ${result.path}",
+                            snackbarMessage = "Auto-loaded ${result.profiles.size} H3VR2 profile(s) via Shizuku"
+                        )
+                    }
+                }
+                ok
+            }
+
             is AutoDetectResult.FoundLocalDirectory -> {
                 preferences.saveLinkedLocalPath(result.directory.absolutePath, result.label)
                 val ok = loadLocalDirectoryInternal(
@@ -618,11 +737,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update {
                         it.copy(
                             autoDetectStatus = "Auto-detected ${result.profiles.size} profile(s) in ${result.label}",
-                            scopedStorageBlocked = false,
                             snackbarMessage = "Auto-detected H3VR2 saves in ${result.label}"
                         )
                     }
                 }
+                ok
             }
 
             is AutoDetectResult.FoundPersistedSafTree -> {
@@ -636,40 +755,94 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update {
                         it.copy(
                             autoDetectStatus = "Auto-connected to ${result.label}",
-                            scopedStorageBlocked = false,
                             snackbarMessage = "Auto-detected H3VR2 saves in ${result.label}"
                         )
                     }
                 }
+                ok
             }
 
-            is AutoDetectResult.ScopedStorageRestricted -> {
+            is AutoDetectResult.PermissionNeeded -> {
+                val msg = when (result.shizukuStatus) {
+                    ShizukuStatus.PERMISSION_REQUIRED ->
+                        "Shizuku is running! Tap 'Authorize Shizuku' below to auto-load Android/data/com.rustltd.h3vr2/files/SaveData/ directly with zero file picking."
+                    ShizukuStatus.READY ->
+                        "Shizuku is connected, but no H3VR2 saves were found yet in Android/data/com.rustltd.h3vr2/files/SaveData/. Launch H3VR2 once to create a save slot, then tap Re-Scan."
+                    ShizukuStatus.NOT_RUNNING ->
+                        "Shizuku is installed on your headset! Open Shizuku and start it (Wireless Debugging), or grant All Files Access below so VendOS Editor can auto-detect your saves."
+                    ShizukuStatus.NOT_INSTALLED ->
+                        if (result.hasAllFilesAccess) {
+                            "All Files Access is granted, but Android 12+ still hides Android/data/com.rustltd.h3vr2 from normal apps. Install & start Shizuku on your headset for instant zero-picker editing of H3VR2 saves."
+                        } else {
+                            "Android blocks the Files app from opening Android/data. Grant All Files Access or start Shizuku below so VendOS Editor automatically finds and edits your H3VR2 saves."
+                        }
+                }
                 _uiState.update {
                     it.copy(
                         isBusy = false,
                         busyMessage = "",
-                        scopedStorageBlocked = true,
-                        autoDetectStatus = "Scanned ${result.checkedLocations} locations. Android Scoped Storage shields ${result.detectedPath} — tap 'Link SaveData Folder' once to grant permanent access.",
-                        snackbarMessage = if (userInitiated) {
-                            "Headset storage requires one-time folder permission for Android/data."
-                        } else null
+                        shizukuStatus = result.shizukuStatus,
+                        hasAllFilesAccess = result.hasAllFilesAccess,
+                        autoDetectStatus = msg,
+                        snackbarMessage = if (userInitiated) "Permission needed to read Android/data." else null
                     )
                 }
+                false
             }
+        }
+    }
 
-            is AutoDetectResult.NotFound -> {
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        busyMessage = "",
-                        scopedStorageBlocked = false,
-                        autoDetectStatus = "Scanned ${result.checkedLocations} headset locations — no H3VR2 .json.gz saves found yet. Link your SaveData folder or open a single .json.gz file.",
-                        snackbarMessage = if (userInitiated) {
-                            "No H3VR2 save files detected automatically. Use 'Link SaveData Folder'."
-                        } else null
-                    )
-                }
+    private suspend fun loadShizukuDirectoryInternal(
+        path: String,
+        label: String,
+        preferredProfileId: String?,
+        silent: Boolean
+    ): Boolean {
+        _uiState.update { it.copy(isBusy = true, busyMessage = "Loading H3VR2 via Shizuku...", errorMessage = null) }
+        return try {
+            val profiles = safRepository.discoverProfilesFromShizukuPath(path)
+            if (profiles.isEmpty()) {
+                _uiState.update { it.copy(isBusy = false, busyMessage = "") }
+                return false
             }
+            val chosen = profiles.firstOrNull { it.id == preferredProfileId } ?: profiles.first()
+            preferences.setLastProfileId(chosen.id)
+
+            val bundle = safRepository.loadProfile(chosen)
+            val inspected = H3vrSaveInspector.inspect(bundle.editableFiles)
+            val backups = backupVault.listBackups()
+
+            _uiState.update {
+                it.copy(
+                    isConnected = true,
+                    isSingleFileMode = false,
+                    linkedLabel = label,
+                    linkedTreeUri = null,
+                    linkedSingleFileUri = null,
+                    linkedLocalPath = null,
+                    linkedShizukuPath = path,
+                    profiles = profiles,
+                    activeProfile = chosen,
+                    loadedFiles = bundle.editableFiles,
+                    allEntries = bundle.allEntries,
+                    inspected = inspected,
+                    parseWarnings = bundle.parseWarnings,
+                    selectedInspectorFilePath = bundle.editableFiles.firstOrNull()?.relativePath,
+                    backups = backups,
+                    isBusy = false,
+                    busyMessage = ""
+                )
+            }
+            true
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    busyMessage = "",
+                    errorMessage = if (silent) null else "Shizuku load failed: ${e.message}"
+                )
+            }
+            false
         }
     }
 
@@ -701,7 +874,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     linkedTreeUri = null,
                     linkedSingleFileUri = null,
                     linkedLocalPath = directory.absolutePath,
-                    scopedStorageBlocked = false,
+                    linkedShizukuPath = null,
                     profiles = profiles,
                     activeProfile = chosen,
                     loadedFiles = bundle.editableFiles,
@@ -751,7 +924,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     linkedTreeUri = uri.toString(),
                     linkedSingleFileUri = null,
                     linkedLocalPath = null,
-                    scopedStorageBlocked = false,
+                    linkedShizukuPath = null,
                     profiles = profiles,
                     activeProfile = chosen,
                     loadedFiles = bundle.editableFiles,
@@ -791,7 +964,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     linkedTreeUri = null,
                     linkedSingleFileUri = uri.toString(),
                     linkedLocalPath = null,
-                    scopedStorageBlocked = false,
+                    linkedShizukuPath = null,
                     profiles = listOf(bundle.profile),
                     activeProfile = bundle.profile,
                     loadedFiles = bundle.editableFiles,

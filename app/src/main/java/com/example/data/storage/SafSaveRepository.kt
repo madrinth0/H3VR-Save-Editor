@@ -8,8 +8,11 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
 import com.example.data.codec.GzipJsonCodec
 import com.example.data.codec.LoadedSaveFile
+import com.example.data.shizuku.ShizukuBridge
+import com.example.data.shizuku.ShizukuStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -39,6 +42,12 @@ data class LoadedProfileBundle(
 )
 
 sealed interface AutoDetectResult {
+    data class FoundShizukuDirectory(
+        val path: String,
+        val label: String,
+        val profiles: List<ProfileDescriptor>
+    ) : AutoDetectResult
+
     data class FoundLocalDirectory(
         val directory: File,
         val label: String,
@@ -51,24 +60,44 @@ sealed interface AutoDetectResult {
         val profiles: List<ProfileDescriptor>
     ) : AutoDetectResult
 
-    data class ScopedStorageRestricted(
-        val detectedPath: String,
-        val checkedLocations: Int
-    ) : AutoDetectResult
-
-    data class NotFound(
+    data class PermissionNeeded(
+        val shizukuStatus: ShizukuStatus,
+        val hasAllFilesAccess: Boolean,
         val checkedLocations: Int
     ) : AutoDetectResult
 }
 
 /**
- * Unified storage repository supporting both automatic headset directory detection (direct File
- * access when permitted by the headset OS) and Android Storage Access Framework (SAF) persistent
- * read/write access with deep auto-drilling into com.rustltd.h3vr2/files/SaveData.
+ * Unified storage repository supporting:
+ * 1. Shizuku privileged access (shizuku://) — directly reads/writes Android/data/com.rustltd.h3vr2
+ *    on Android 12-15 / Meta Quest without needing the system Files app or PC ADB!
+ * 2. Direct filesystem / All Files Access (file://) — zero folder picking when permitted.
+ * 3. Storage Access Framework (content://) — optional fallback.
  */
-class SafSaveRepository(private val context: Context) {
-
+class SafSaveRepository(
+    private val context: Context,
+    val shizukuBridge: ShizukuBridge
+) {
     private val resolver: ContentResolver get() = context.contentResolver
+
+    fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    fun buildAllFilesAccessIntent(): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        }
+    }
 
     fun buildH3vrInitialHintUri(): Uri {
         return DocumentsContract.buildDocumentUri(
@@ -88,6 +117,9 @@ class SafSaveRepository(private val context: Context) {
     }
 
     fun resolveDisplayName(uri: Uri): String {
+        if (uri.scheme == SCHEME_SHIZUKU) {
+            return extractShizukuPath(uri.toString()).substringAfterLast('/').ifBlank { "H3VR2 (Shizuku)" }
+        }
         if (uri.scheme == "file") {
             return uri.path?.let { File(it).name }?.ifBlank { "SaveData" } ?: "SaveData"
         }
@@ -112,32 +144,42 @@ class SafSaveRepository(private val context: Context) {
     }
 
     /**
-     * Automatically scans granted SAF permissions and standard Meta Quest / Android H3VR2
-     * save directories without requiring manual browsing.
+     * Automatically detects H3VR2 saves across Shizuku (Android/data bypass), direct headset storage
+     * (All Files Access), and any previously persisted SAF folders.
      */
     suspend fun autoDetectH3vrSaves(): AutoDetectResult = withContext(Dispatchers.IO) {
         var checkedCount = 0
-        var restrictedPath: String? = null
+        val shizukuStatus = shizukuBridge.refreshStatus()
 
-        // 1. Check any previously persisted SAF folder permissions (including parent dirs like Android/data)
-        val persisted = runCatching { resolver.persistedUriPermissions }.getOrDefault(emptyList())
-        for (perm in persisted) {
-            if (!perm.isReadPermission) continue
-            checkedCount++
-            val uri = perm.uri
-            if (DocumentsContract.isTreeUri(uri)) {
-                val profiles = runCatching { discoverProfiles(uri) }.getOrDefault(emptyList())
-                if (profiles.isNotEmpty() && hasAnySaveFilesSaf(profiles.first())) {
-                    return@withContext AutoDetectResult.FoundPersistedSafTree(
-                        treeUri = uri,
-                        label = resolveDisplayName(uri),
-                        profiles = profiles
-                    )
+        // 1. Shizuku direct scan of /storage/emulated/0/Android/data/com.rustltd.h3vr2/files/SaveData
+        if (shizukuStatus == ShizukuStatus.READY) {
+            val svc = shizukuBridge.ensureConnected()
+            if (svc != null) {
+                val shizukuCandidates = listOf(
+                    "/storage/emulated/0/Android/data/com.rustltd.h3vr2/files/SaveData" to "H3VR2 • Shizuku",
+                    "/sdcard/Android/data/com.rustltd.h3vr2/files/SaveData" to "H3VR2 • Shizuku",
+                    "/storage/emulated/0/Android/data/com.rustltd.h3vr2/files" to "H3VR2 • Shizuku",
+                    "/storage/emulated/0/Android/data/com.rustltd.h3vr2" to "H3VR2 • Shizuku",
+                    "/storage/emulated/0/SaveData" to "SaveData • Shizuku",
+                    "/storage/emulated/0/Download/SaveData" to "Download/SaveData • Shizuku"
+                )
+                for ((path, label) in shizukuCandidates) {
+                    checkedCount++
+                    if (shizukuBridge.isDirectory(path)) {
+                        val profiles = discoverProfilesFromShizukuPath(path)
+                        if (profiles.isNotEmpty() && hasAnySaveFilesShizuku(profiles.first())) {
+                            return@withContext AutoDetectResult.FoundShizukuDirectory(
+                                path = path,
+                                label = label,
+                                profiles = profiles
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        // 2. Scan standard headset filesystem paths directly
+        // 2. Direct filesystem scan (works with All Files Access or accessible folders)
         val extRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
         val candidateDirs = buildList {
             if (extRoot != null) {
@@ -160,19 +202,8 @@ class SafSaveRepository(private val context: Context) {
 
         for ((dir, label) in candidateDirs) {
             checkedCount++
-            val isH3vrAndroidData = dir.absolutePath.contains("Android/data/com.rustltd.h3vr2")
-            val children = runCatching { dir.listFiles() }.getOrNull()
-            if (children == null) {
-                if (isH3vrAndroidData && restrictedPath == null) {
-                    // On Android 11+, Android/data/com.rustltd.h3vr2 exists or is shielded by Scoped Storage
-                    val androidDataDir = extRoot?.let { File(it, "Android/data") }
-                    if (dir.exists() || (androidDataDir != null && androidDataDir.exists())) {
-                        restrictedPath = "Android/data/com.rustltd.h3vr2/files/SaveData/"
-                    }
-                }
-                continue
-            }
-
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            if (children.isEmpty()) continue
             val profiles = discoverProfilesFromLocalDir(dir)
             if (profiles.isNotEmpty() && hasAnySaveFilesLocal(profiles.first())) {
                 return@withContext AutoDetectResult.FoundLocalDirectory(
@@ -183,20 +214,77 @@ class SafSaveRepository(private val context: Context) {
             }
         }
 
-        if (restrictedPath != null) {
-            AutoDetectResult.ScopedStorageRestricted(
-                detectedPath = restrictedPath,
-                checkedLocations = checkedCount
-            )
-        } else {
-            AutoDetectResult.NotFound(checkedLocations = checkedCount)
+        // 3. Previously persisted SAF tree permissions
+        val persisted = runCatching { resolver.persistedUriPermissions }.getOrDefault(emptyList())
+        for (perm in persisted) {
+            if (!perm.isReadPermission) continue
+            checkedCount++
+            val uri = perm.uri
+            if (DocumentsContract.isTreeUri(uri)) {
+                val profiles = runCatching { discoverProfiles(uri) }.getOrDefault(emptyList())
+                if (profiles.isNotEmpty() && hasAnySaveFilesSaf(profiles.first())) {
+                    return@withContext AutoDetectResult.FoundPersistedSafTree(
+                        treeUri = uri,
+                        label = resolveDisplayName(uri),
+                        profiles = profiles
+                    )
+                }
+            }
         }
+
+        AutoDetectResult.PermissionNeeded(
+            shizukuStatus = shizukuStatus,
+            hasAllFilesAccess = hasAllFilesAccess(),
+            checkedLocations = checkedCount
+        )
     }
 
-    /**
-     * Discovers H3VR2 Profile0/Profile1/Profile2 folders from a local filesystem directory,
-     * auto-drilling through Android/data/com.rustltd.h3vr2/files/SaveData if given a parent folder.
-     */
+    suspend fun discoverProfilesFromShizukuPath(rootPath: String): List<ProfileDescriptor> =
+        withContext(Dispatchers.IO) {
+            var currentPath = rootPath.trimEnd('/')
+            val drillChain = listOf("Android", "data", "com.rustltd.h3vr2", "files", "SaveData")
+            for (step in drillChain) {
+                val entries = shizukuBridge.listEntries(currentPath)
+                val match = entries.firstOrNull { it.isDirectory && it.name.equals(step, ignoreCase = true) }
+                if (match != null) {
+                    currentPath = "$currentPath/${match.name}"
+                }
+            }
+
+            val children = shizukuBridge.listEntries(currentPath)
+            val profileDirs = children
+                .filter { it.isDirectory && PROFILE_REGEX.matches(it.name) }
+                .sortedBy { extractProfileNumber(it.name) }
+
+            if (profileDirs.isNotEmpty()) {
+                profileDirs.map { dir ->
+                    val num = extractProfileNumber(dir.name)
+                    val slotLabel = if (num >= 0) "Slot ${num + 1} (${dir.name})" else dir.name
+                    val fullPath = "$currentPath/${dir.name}"
+                    ProfileDescriptor(
+                        id = dir.name,
+                        displayTitle = slotLabel,
+                        folderName = dir.name,
+                        treeUriString = buildShizukuUri(fullPath),
+                        rootDocumentId = fullPath
+                    )
+                }
+            } else {
+                val folderName = currentPath.substringAfterLast('/').ifBlank { "SaveData" }
+                val num = extractProfileNumber(folderName)
+                val title = if (num >= 0) "Slot ${num + 1} ($folderName)" else folderName
+                listOf(
+                    ProfileDescriptor(
+                        id = folderName,
+                        displayTitle = title,
+                        folderName = folderName,
+                        treeUriString = buildShizukuUri(currentPath),
+                        rootDocumentId = currentPath
+                    )
+                )
+            }
+        }
+
     fun discoverProfilesFromLocalDir(rootDir: File): List<ProfileDescriptor> {
         if (!rootDir.exists() || !rootDir.isDirectory) return emptyList()
 
@@ -247,6 +335,21 @@ class SafSaveRepository(private val context: Context) {
         return current
     }
 
+    private suspend fun hasAnySaveFilesShizuku(profile: ProfileDescriptor): Boolean {
+        return containsSaveFileShizukuRecursive(profile.rootDocumentId, depth = 0, maxDepth = 3)
+    }
+
+    private suspend fun containsSaveFileShizukuRecursive(dirPath: String, depth: Int, maxDepth: Int): Boolean {
+        if (depth > maxDepth) return false
+        for (entry in shizukuBridge.listEntries(dirPath)) {
+            if (!entry.isDirectory && isSaveFileName(entry.name)) return true
+            if (entry.isDirectory && containsSaveFileShizukuRecursive("$dirPath/${entry.name}", depth + 1, maxDepth)) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun hasAnySaveFilesLocal(profile: ProfileDescriptor): Boolean {
         val dir = File(profile.rootDocumentId)
         if (!dir.exists() || !dir.isDirectory) return false
@@ -277,6 +380,9 @@ class SafSaveRepository(private val context: Context) {
     }
 
     suspend fun discoverProfiles(treeUri: Uri): List<ProfileDescriptor> = withContext(Dispatchers.IO) {
+        if (treeUri.scheme == SCHEME_SHIZUKU) {
+            return@withContext discoverProfilesFromShizukuPath(extractShizukuPath(treeUri.toString()))
+        }
         if (treeUri.scheme == "file") {
             val dir = treeUri.path?.let { File(it) } ?: return@withContext emptyList()
             return@withContext discoverProfilesFromLocalDir(dir)
@@ -285,7 +391,6 @@ class SafSaveRepository(private val context: Context) {
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val rootName = rootDocId.substringAfterLast('/').substringAfterLast(':').ifBlank { "SaveData" }
 
-        // Automatically drill down if user picked storage root, Android/data, com.rustltd.h3vr2, or files
         var currentDocId = rootDocId
         var currentName = rootName
         val drillChain = listOf("Android", "data", "com.rustltd.h3vr2", "files", "SaveData")
@@ -332,12 +437,16 @@ class SafSaveRepository(private val context: Context) {
 
     suspend fun loadProfile(profile: ProfileDescriptor): LoadedProfileBundle = withContext(Dispatchers.IO) {
         val allEntries = mutableListOf<RawProfileEntry>()
-        if (profile.treeUriString.startsWith("file://")) {
-            val rootDir = File(profile.rootDocumentId)
-            collectLocalFilesRecursive(rootDir, "", allEntries)
-        } else {
-            val treeUri = Uri.parse(profile.treeUriString)
-            collectFilesRecursive(treeUri, profile.rootDocumentId, "", allEntries)
+        when {
+            profile.treeUriString.startsWith("$SCHEME_SHIZUKU://") -> {
+                collectShizukuFilesRecursive(profile.rootDocumentId, "", allEntries)
+            }
+            profile.treeUriString.startsWith("file://") -> {
+                collectLocalFilesRecursive(File(profile.rootDocumentId), "", allEntries)
+            }
+            else -> {
+                collectFilesRecursive(Uri.parse(profile.treeUriString), profile.rootDocumentId, "", allEntries)
+            }
         }
 
         val editableFiles = mutableListOf<LoadedSaveFile>()
@@ -352,8 +461,7 @@ class SafSaveRepository(private val context: Context) {
         for (entry in sortedEntries) {
             if (isSaveFileName(entry.displayName)) {
                 try {
-                    val uri = Uri.parse(entry.documentUriString)
-                    val bytes = readBytes(uri)
+                    val bytes = readBytes(Uri.parse(entry.documentUriString))
                     val decoded = GzipJsonCodec.decode(bytes)
                     editableFiles.add(
                         LoadedSaveFile(
@@ -434,6 +542,9 @@ class SafSaveRepository(private val context: Context) {
     }
 
     suspend fun readBytes(uri: Uri): ByteArray = withContext(Dispatchers.IO) {
+        if (uri.scheme == SCHEME_SHIZUKU) {
+            return@withContext shizukuBridge.readFileBytes(extractShizukuPath(uri.toString()))
+        }
         if (uri.scheme == "file") {
             val file = uri.path?.let { File(it) } ?: throw IOException("Invalid file path: $uri")
             return@withContext file.readBytes()
@@ -443,6 +554,10 @@ class SafSaveRepository(private val context: Context) {
     }
 
     suspend fun writeBytes(uri: Uri, bytes: ByteArray) = withContext(Dispatchers.IO) {
+        if (uri.scheme == SCHEME_SHIZUKU) {
+            shizukuBridge.writeFileBytes(extractShizukuPath(uri.toString()), bytes)
+            return@withContext
+        }
         if (uri.scheme == "file") {
             val file = uri.path?.let { File(it) } ?: throw IOException("Invalid file path: $uri")
             file.parentFile?.mkdirs()
@@ -463,7 +578,19 @@ class SafSaveRepository(private val context: Context) {
         filesByRelativePath: Map<String, ByteArray>
     ): Int = withContext(Dispatchers.IO) {
         if (profile.treeUriString.isBlank()) {
-            throw IOException("Single-file mode cannot restore a full profile snapshot. Link a SaveData folder first.")
+            throw IOException("Single-file mode cannot restore a full profile snapshot. Connect via Shizuku or a SaveData folder first.")
+        }
+
+        if (profile.treeUriString.startsWith("$SCHEME_SHIZUKU://")) {
+            val rootPath = profile.rootDocumentId.trimEnd('/')
+            var count = 0
+            for ((relativePath, bytes) in filesByRelativePath) {
+                val clean = relativePath.replace('\\', '/').trimStart('/')
+                if (clean.isBlank() || clean.contains("..")) continue
+                shizukuBridge.writeFileBytes("$rootPath/$clean", bytes)
+                count++
+            }
+            return@withContext count
         }
 
         if (profile.treeUriString.startsWith("file://")) {
@@ -615,6 +742,30 @@ class SafSaveRepository(private val context: Context) {
         }
     }
 
+    private suspend fun collectShizukuFilesRecursive(
+        dirPath: String,
+        prefix: String,
+        out: MutableList<RawProfileEntry>
+    ) {
+        val cleanDir = dirPath.trimEnd('/')
+        for (entry in shizukuBridge.listEntries(cleanDir)) {
+            val fullPath = "$cleanDir/${entry.name}"
+            val relPath = if (prefix.isEmpty()) entry.name else "$prefix/${entry.name}"
+            if (entry.isDirectory) {
+                collectShizukuFilesRecursive(fullPath, relPath, out)
+            } else {
+                out.add(
+                    RawProfileEntry(
+                        relativePath = relPath,
+                        displayName = entry.name,
+                        documentUriString = buildShizukuUri(fullPath),
+                        sizeBytes = entry.sizeBytes
+                    )
+                )
+            }
+        }
+    }
+
     private fun isSaveFileName(name: String): Boolean {
         val lower = name.lowercase(Locale.US)
         return lower.endsWith(".json.gz") || lower.endsWith(".json") || lower.endsWith(".gz")
@@ -626,7 +777,17 @@ class SafSaveRepository(private val context: Context) {
     }
 
     companion object {
+        const val SCHEME_SHIZUKU = "shizuku"
         private val PROFILE_REGEX = Regex("^profile(\\d+)$", RegexOption.IGNORE_CASE)
+
+        fun buildShizukuUri(absolutePath: String): String {
+            val normalized = if (absolutePath.startsWith("/")) absolutePath else "/$absolutePath"
+            return "$SCHEME_SHIZUKU://$normalized"
+        }
+
+        fun extractShizukuPath(uriString: String): String {
+            return uriString.removePrefix("$SCHEME_SHIZUKU://")
+        }
 
         fun createOpenDocumentTreeIntent(initialUri: Uri?): Intent {
             return Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {

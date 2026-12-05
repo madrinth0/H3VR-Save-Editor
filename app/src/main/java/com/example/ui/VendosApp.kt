@@ -70,10 +70,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
@@ -113,6 +116,11 @@ fun VendosApp(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.onAppResumed()
+    }
 
     var showQuestGuide by remember { mutableStateOf(false) }
     var viewingVaultWithoutConnection by remember { mutableStateOf(false) }
@@ -397,9 +405,20 @@ fun VendosApp(
                     if (!showWorkspace) {
                         ConnectScreen(
                             backupCount = state.backups.size,
+                            shizukuStatus = state.shizukuStatus,
+                            hasAllFilesAccess = state.hasAllFilesAccess,
                             autoDetectStatus = state.autoDetectStatus,
-                            scopedStorageBlocked = state.scopedStorageBlocked,
                             errorMessage = state.errorMessage,
+                            onConnectShizuku = { viewModel.requestShizukuOrLoad() },
+                            onRequestAllFilesAccess = {
+                                if (state.hasAllFilesAccess) {
+                                    viewModel.autoDetectSaves()
+                                } else {
+                                    runCatching {
+                                        context.startActivity(viewModel.safRepository.buildAllFilesAccessIntent())
+                                    }
+                                }
+                            },
                             onAutoDetect = { viewModel.autoDetectSaves() },
                             onSelectFolder = launchFolderPicker,
                             onOpenSingleFile = launchSingleFilePicker,

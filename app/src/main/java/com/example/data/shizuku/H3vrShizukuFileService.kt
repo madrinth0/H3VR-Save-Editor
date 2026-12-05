@@ -1,0 +1,106 @@
+package com.example.data.shizuku
+
+import android.content.Context
+import android.system.Os
+import androidx.annotation.Keep
+import com.example.shizuku.IH3vrFileService
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import kotlin.system.exitProcess
+
+/**
+ * Privileged Shizuku UserService running under shell (UID 2000) or root (UID 0).
+ * Directly reads and writes /storage/emulated/0/Android/data/com.rustltd.h3vr2/files/SaveData/
+ * on Meta Quest / Android 12-15 without needing the system Files app or an ADB PC tether.
+ */
+@Keep
+class H3vrShizukuFileService : IH3vrFileService.Stub {
+
+    @Keep
+    constructor() : super()
+
+    @Keep
+    @Suppress("UNUSED_PARAMETER")
+    constructor(context: Context) : super()
+
+    override fun destroy() {
+        exitProcess(0)
+    }
+
+    override fun exists(path: String): Boolean {
+        return runCatching { File(path).exists() }.getOrDefault(false)
+    }
+
+    override fun isDirectory(path: String): Boolean {
+        return runCatching { File(path).isDirectory }.getOrDefault(false)
+    }
+
+    override fun getFileSize(path: String): Long {
+        return runCatching {
+            val f = File(path)
+            if (f.isFile) f.length() else -1L
+        }.getOrDefault(-1L)
+    }
+
+    override fun listEntries(dirPath: String): Array<String> {
+        val dir = File(dirPath)
+        val children = runCatching { dir.listFiles() }.getOrNull() ?: return emptyArray()
+        return children.map { child ->
+            val kind = if (child.isDirectory) "D" else "F"
+            val size = if (child.isFile) child.length() else 0L
+            "$kind|${child.name}|$size"
+        }.toTypedArray()
+    }
+
+    override fun readFileChunk(path: String, offset: Long, length: Int): ByteArray? {
+        return runCatching {
+            val file = File(path)
+            if (!file.isFile) return null
+            val remaining = (file.length() - offset).coerceAtLeast(0L)
+            val toRead = minOf(remaining, length.toLong()).toInt()
+            if (toRead <= 0) return ByteArray(0)
+            val buffer = ByteArray(toRead)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(offset)
+                var readTotal = 0
+                while (readTotal < toRead) {
+                    val r = raf.read(buffer, readTotal, toRead - readTotal)
+                    if (r <= 0) break
+                    readTotal += r
+                }
+                if (readTotal == toRead) buffer else buffer.copyOf(readTotal)
+            }
+        }.getOrNull()
+    }
+
+    override fun writeFileChunk(path: String, data: ByteArray?, append: Boolean): Boolean {
+        val bytes = data ?: ByteArray(0)
+        return runCatching {
+            val file = File(path)
+            file.parentFile?.mkdirs()
+            FileOutputStream(file, append).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun ensureParentDirs(filePath: String): Boolean {
+        return runCatching {
+            val parent = File(filePath).parentFile ?: return true
+            if (parent.exists()) parent.isDirectory else parent.mkdirs()
+        }.getOrDefault(false)
+    }
+
+    override fun makeWorldReadWrite(filePath: String): Boolean {
+        return runCatching {
+            val file = File(filePath)
+            file.setReadable(true, false)
+            file.setWritable(true, false)
+            runCatching { Os.chmod(filePath, 0x1B6) } // 0666 octal
+            true
+        }.getOrDefault(false)
+    }
+}

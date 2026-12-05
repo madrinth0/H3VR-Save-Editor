@@ -358,7 +358,7 @@ fun QuestPathGuideDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "Tip: If Horizon OS hides Android/data in the folder picker, select Profile0 or footlong.base directly, or use 'Open Single .json.gz File' to edit Economy.json.gz on the spot. Always close H3VR2 before saving or restoring.",
+                    text = "1. Best for Quest (Android 12–14): Start Shizuku on your headset (via Wireless Debugging) and tap 'Authorize Shizuku & Load'. VendOS Editor immediately reads and writes Android/data directly with zero Files app needed.\n2. Storage Permission: Tap 'Grant All Files Storage Permission' to let VendOS Editor scan headset storage directly.\n3. Always close H3VR2 before saving edits or restoring a snapshot.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

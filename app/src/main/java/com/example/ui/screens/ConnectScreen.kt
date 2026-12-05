@@ -22,12 +22,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.SdStorage
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -52,6 +54,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.shizuku.ShizukuStatus
 import com.example.ui.components.StatusBadgePill
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.SteelCyan
@@ -61,9 +64,12 @@ import com.example.ui.theme.VendosAmber
 @Composable
 fun ConnectScreen(
     backupCount: Int,
+    shizukuStatus: ShizukuStatus,
+    hasAllFilesAccess: Boolean,
     autoDetectStatus: String?,
-    scopedStorageBlocked: Boolean,
     errorMessage: String?,
+    onConnectShizuku: () -> Unit,
+    onRequestAllFilesAccess: () -> Unit,
     onAutoDetect: () -> Unit,
     onSelectFolder: () -> Unit,
     onOpenSingleFile: () -> Unit,
@@ -71,6 +77,26 @@ fun ConnectScreen(
     onOpenBackupsOnly: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val shizukuButtonText = when (shizukuStatus) {
+        ShizukuStatus.READY -> "Auto-Load via Shizuku"
+        ShizukuStatus.PERMISSION_REQUIRED -> "Authorize Shizuku & Load"
+        ShizukuStatus.NOT_RUNNING -> "Connect Shizuku (Start Service)"
+        ShizukuStatus.NOT_INSTALLED -> "Connect via Shizuku"
+    }
+
+    val shizukuBadgeText = when (shizukuStatus) {
+        ShizukuStatus.READY -> "SHIZUKU READY"
+        ShizukuStatus.PERMISSION_REQUIRED -> "SHIZUKU DETECTED"
+        ShizukuStatus.NOT_RUNNING -> "SHIZUKU STOPPED"
+        ShizukuStatus.NOT_INSTALLED -> "SHIZUKU NOT INSTALLED"
+    }
+
+    val shizukuBadgeColor = when (shizukuStatus) {
+        ShizukuStatus.READY -> VaultEmerald
+        ShizukuStatus.PERMISSION_REQUIRED -> VendosAmber
+        else -> SteelCyan
+    }
+
     BoxWithConstraints(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
@@ -93,7 +119,7 @@ fun ConnectScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (isWide) 250.dp else 210.dp)
+                        .height(if (isWide) 235.dp else 200.dp)
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.img_vendos_banner_1796414526775),
@@ -125,15 +151,15 @@ fun ConnectScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             StatusBadgePill(
-                                text = "ON-HEADSET • AUTO-DETECT",
-                                containerColor = Color(0xCC241C0A),
-                                contentColor = VendosAmber,
-                                dotColor = VendosAmber
+                                text = shizukuBadgeText,
+                                containerColor = Color(0xCC161C24),
+                                contentColor = shizukuBadgeColor,
+                                dotColor = shizukuBadgeColor
                             )
                             StatusBadgePill(
-                                text = ".JSON.GZ NATIVE",
+                                text = if (hasAllFilesAccess) "STORAGE GRANTED" else "ALL FILES OFF",
                                 containerColor = Color(0xCC102830),
-                                contentColor = SteelCyan
+                                contentColor = if (hasAllFilesAccess) VaultEmerald else SteelCyan
                             )
                         }
 
@@ -144,10 +170,10 @@ fun ConnectScreen(
                                 color = Color(0xFFECEFF4)
                             )
                             Text(
-                                text = "Edit H3VR2 economy, VendOS resources, XP, HUB merchants, loadouts, and SpawnR recipes directly on your Quest — with 1-tap raid checkpoints.",
+                                text = "Automatically finds and edits H3VR2 saves directly inside Android/data via Shizuku or Storage Permission — no Android Files app or PC ADB needed.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = Color(0xFFCBD5E1),
-                                modifier = Modifier.widthIn(max = 560.dp)
+                                modifier = Modifier.widthIn(max = 580.dp)
                             )
                         }
                     }
@@ -169,10 +195,10 @@ fun ConnectScreen(
                 }
             }
 
-            // Primary Action Deck (Large VR-friendly targets)
+            // Direct Auto-Access Card (Shizuku + All Files Access)
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
             ) {
                 Column(
                     modifier = Modifier.padding(20.dp),
@@ -185,11 +211,11 @@ fun ConnectScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Connect Headset Save Storage",
+                                text = "Direct Android/data Access",
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Automatically scans headset SaveData paths on launch, or grant one-time SAF access to auto-drill straight into Profile0–Profile2.",
+                                text = "Bypass the Android Files app restriction completely. Grant Shizuku (recommended for Quest Android 12–14) or All Files Access to auto-detect Profile0–Profile2 immediately.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -208,11 +234,7 @@ fun ConnectScreen(
 
                     if (!autoDetectStatus.isNullOrBlank()) {
                         Surface(
-                            color = if (scopedStorageBlocked) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHigh
-                            },
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -224,7 +246,7 @@ fun ConnectScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Radar,
                                     contentDescription = null,
-                                    tint = if (scopedStorageBlocked) VendosAmber else SteelCyan,
+                                    tint = VendosAmber,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Text(
@@ -246,12 +268,12 @@ fun ConnectScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "AUTO-SCAN TARGET DIRECTORY",
+                                text = "AUTO-DETECTED H3VR2 SAVE DIRECTORY",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = stringResource(R.string.quest_save_path),
+                                text = "/storage/emulated/0/${stringResource(R.string.quest_save_path)}",
                                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily),
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -264,80 +286,92 @@ fun ConnectScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Button(
-                                onClick = onSelectFolder,
+                                onClick = onConnectShizuku,
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .weight(1.2f)
                                     .heightIn(min = 56.dp)
-                                    .testTag("link_savedata_folder_button")
+                                    .testTag("connect_shizuku_button")
                             ) {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                                Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null)
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    if (scopedStorageBlocked) "Grant SaveData Access"
-                                    else stringResource(R.string.action_select_folder)
-                                )
+                                Text(shizukuButtonText)
                             }
                             FilledTonalButton(
-                                onClick = onAutoDetect,
+                                onClick = onRequestAllFilesAccess,
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 56.dp)
-                                    .testTag("auto_detect_saves_button")
+                                    .testTag("grant_storage_permission_button")
                             ) {
-                                Icon(Icons.Rounded.Radar, contentDescription = null)
+                                Icon(Icons.Rounded.SdStorage, contentDescription = null)
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text("Auto-Detect Saves")
-                            }
-                            OutlinedButton(
-                                onClick = onOpenSingleFile,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 56.dp)
-                                    .testTag("open_single_file_button")
-                            ) {
-                                Icon(Icons.Rounded.Description, contentDescription = null)
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text("Single .json.gz")
+                                Text(if (hasAllFilesAccess) "Storage Granted • Scan" else "Grant Storage Access")
                             }
                         }
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
-                                onClick = onSelectFolder,
+                                onClick = onConnectShizuku,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 54.dp)
-                                    .testTag("link_savedata_folder_button")
+                                    .testTag("connect_shizuku_button")
                             ) {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                                Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null)
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    if (scopedStorageBlocked) "Grant SaveData Folder Access"
-                                    else stringResource(R.string.action_select_folder)
-                                )
+                                Text(shizukuButtonText)
                             }
                             FilledTonalButton(
-                                onClick = onAutoDetect,
+                                onClick = onRequestAllFilesAccess,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 52.dp)
-                                    .testTag("auto_detect_saves_button")
+                                    .testTag("grant_storage_permission_button")
                             ) {
-                                Icon(Icons.Rounded.Radar, contentDescription = null)
+                                Icon(Icons.Rounded.SdStorage, contentDescription = null)
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text("Auto-Detect Headset Saves")
+                                Text(if (hasAllFilesAccess) "All Files Granted • Scan Now" else "Grant All Files Storage Permission")
                             }
-                            OutlinedButton(
-                                onClick = onOpenSingleFile,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 52.dp)
-                                    .testTag("open_single_file_button")
-                            ) {
-                                Icon(Icons.Rounded.Description, contentDescription = null)
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(stringResource(R.string.action_open_single_file))
-                            }
+                        }
+                    }
+
+                    // Secondary manual options row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onAutoDetect,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("auto_detect_saves_button")
+                        ) {
+                            Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Re-Scan")
+                        }
+                        OutlinedButton(
+                            onClick = onSelectFolder,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("link_savedata_folder_button")
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Pick Folder")
+                        }
+                        OutlinedButton(
+                            onClick = onOpenSingleFile,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("open_single_file_button")
+                        ) {
+                            Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Single File")
                         }
                     }
 

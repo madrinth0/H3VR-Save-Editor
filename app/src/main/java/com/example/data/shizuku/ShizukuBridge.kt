@@ -1,0 +1,255 @@
+package com.example.data.shizuku
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.IBinder
+import com.example.BuildConfig
+import com.example.shizuku.IH3vrFileService
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import rikka.shizuku.Shizuku
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+
+enum class ShizukuStatus {
+    NOT_INSTALLED,
+    NOT_RUNNING,
+    PERMISSION_REQUIRED,
+    READY
+}
+
+data class ShizukuDirEntry(
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long
+)
+
+/**
+ * Manages Shizuku binder lifecycle, permission requests, and chunked IPC file operations
+ * against H3vrShizukuFileService.
+ */
+class ShizukuBridge(private val context: Context) {
+
+    private val _status = MutableStateFlow(ShizukuStatus.NOT_RUNNING)
+    val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
+
+    @Volatile
+    private var service: IH3vrFileService? = null
+
+    private var pendingBind: CompletableDeferred<IH3vrFileService?>? = null
+    private val bindMutex = Mutex()
+    private var onPermissionResultCallback: ((Boolean) -> Unit)? = null
+
+    private val userServiceArgs: Shizuku.UserServiceArgs by lazy {
+        Shizuku.UserServiceArgs(
+            ComponentName(BuildConfig.APPLICATION_ID, H3vrShizukuFileService::class.java.name)
+        )
+            .daemon(false)
+            .processNameSuffix("h3vr_fs")
+            .debuggable(BuildConfig.DEBUG)
+            .version(BuildConfig.VERSION_CODE)
+            .tag("vendos_h3vr_fs")
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val svc = if (binder != null && binder.pingBinder()) {
+                IH3vrFileService.Stub.asInterface(binder)
+            } else {
+                null
+            }
+            service = svc
+            pendingBind?.complete(svc)
+            pendingBind = null
+            refreshStatus()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            service = null
+            pendingBind?.complete(null)
+            pendingBind = null
+            refreshStatus()
+        }
+    }
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        refreshStatus()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        service = null
+        refreshStatus()
+    }
+
+    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE) {
+            val granted = grantResult == PackageManager.PERMISSION_GRANTED
+            refreshStatus()
+            onPermissionResultCallback?.invoke(granted)
+        }
+    }
+
+    init {
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+        }
+        refreshStatus()
+    }
+
+    fun setOnPermissionResult(callback: (Boolean) -> Unit) {
+        onPermissionResultCallback = callback
+    }
+
+    fun isShizukuAppInstalled(): Boolean {
+        return runCatching {
+            context.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun refreshStatus(): ShizukuStatus {
+        val next = runCatching {
+            if (!Shizuku.pingBinder()) {
+                if (isShizukuAppInstalled()) ShizukuStatus.NOT_RUNNING else ShizukuStatus.NOT_INSTALLED
+            } else if (Shizuku.isPreV11()) {
+                ShizukuStatus.NOT_RUNNING
+            } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                ShizukuStatus.READY
+            } else {
+                ShizukuStatus.PERMISSION_REQUIRED
+            }
+        }.getOrElse {
+            if (isShizukuAppInstalled()) ShizukuStatus.NOT_RUNNING else ShizukuStatus.NOT_INSTALLED
+        }
+        _status.value = next
+        return next
+    }
+
+    fun requestPermission(): Boolean {
+        val current = refreshStatus()
+        if (current == ShizukuStatus.READY) return true
+        if (current != ShizukuStatus.PERMISSION_REQUIRED) return false
+        return runCatching {
+            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+            true
+        }.getOrDefault(false)
+    }
+
+    suspend fun ensureConnected(): IH3vrFileService? = withContext(Dispatchers.IO) {
+        if (refreshStatus() != ShizukuStatus.READY) return@withContext null
+        service?.takeIf { runCatching { it.asBinder().pingBinder() }.getOrDefault(false) }?.let {
+            return@withContext it
+        }
+
+        bindMutex.withLock {
+            service?.takeIf { runCatching { it.asBinder().pingBinder() }.getOrDefault(false) }?.let {
+                return@withLock it
+            }
+            val deferred = CompletableDeferred<IH3vrFileService?>()
+            pendingBind = deferred
+            try {
+                Shizuku.bindUserService(userServiceArgs, serviceConnection)
+            } catch (_: Throwable) {
+                pendingBind = null
+                return@withLock null
+            }
+            withTimeoutOrNull(6_000L) { deferred.await() }
+        }
+    }
+
+    suspend fun exists(path: String): Boolean = withContext(Dispatchers.IO) {
+        val svc = ensureConnected() ?: return@withContext false
+        runCatching { svc.exists(path) }.getOrDefault(false)
+    }
+
+    suspend fun isDirectory(path: String): Boolean = withContext(Dispatchers.IO) {
+        val svc = ensureConnected() ?: return@withContext false
+        runCatching { svc.isDirectory(path) }.getOrDefault(false)
+    }
+
+    suspend fun listEntries(dirPath: String): List<ShizukuDirEntry> = withContext(Dispatchers.IO) {
+        val svc = ensureConnected() ?: return@withContext emptyList()
+        val raw = runCatching { svc.listEntries(dirPath) }.getOrNull() ?: return@withContext emptyList()
+        raw.mapNotNull { line ->
+            val firstPipe = line.indexOf('|')
+            val lastPipe = line.lastIndexOf('|')
+            if (firstPipe <= 0 || lastPipe <= firstPipe) return@mapNotNull null
+            val kind = line.substring(0, firstPipe)
+            val name = line.substring(firstPipe + 1, lastPipe)
+            val size = line.substring(lastPipe + 1).toLongOrNull() ?: 0L
+            ShizukuDirEntry(
+                name = name,
+                isDirectory = kind == "D",
+                sizeBytes = size
+            )
+        }
+    }
+
+    suspend fun readFileBytes(path: String): ByteArray = withContext(Dispatchers.IO) {
+        val svc = ensureConnected() ?: throw IOException("Shizuku service is not connected.")
+        val totalSize = svc.getFileSize(path)
+        if (totalSize < 0L) throw IOException("File not found via Shizuku: $path")
+        if (totalSize == 0L) return@withContext ByteArray(0)
+
+        val out = ByteArrayOutputStream(totalSize.toInt().coerceAtLeast(1024))
+        var offset = 0L
+        while (offset < totalSize) {
+            val chunk = svc.readFileChunk(path, offset, CHUNK_SIZE_BYTES)
+                ?: throw IOException("Failed reading chunk at offset $offset for $path")
+            if (chunk.isEmpty()) break
+            out.write(chunk)
+            offset += chunk.size
+        }
+        out.toByteArray()
+    }
+
+    suspend fun writeFileBytes(path: String, bytes: ByteArray) = withContext(Dispatchers.IO) {
+        val svc = ensureConnected() ?: throw IOException("Shizuku service is not connected.")
+        if (!svc.ensureParentDirs(path)) {
+            throw IOException("Could not create parent folders via Shizuku for $path")
+        }
+        if (bytes.isEmpty()) {
+            if (!svc.writeFileChunk(path, ByteArray(0), false)) {
+                throw IOException("Failed writing empty file via Shizuku: $path")
+            }
+        } else {
+            var offset = 0
+            while (offset < bytes.size) {
+                val end = minOf(offset + CHUNK_SIZE_BYTES, bytes.size)
+                val slice = bytes.copyOfRange(offset, end)
+                val ok = svc.writeFileChunk(path, slice, offset > 0)
+                if (!ok) throw IOException("Failed writing chunk at $offset for $path")
+                offset = end
+            }
+        }
+        svc.makeWorldReadWrite(path)
+    }
+
+    fun close() {
+        runCatching {
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+            if (service != null) {
+                Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
+            }
+        }
+        service = null
+    }
+
+    companion object {
+        private const val SHIZUKU_PERMISSION_REQUEST_CODE = 4201
+        private const val CHUNK_SIZE_BYTES = 256 * 1024 // Safe well below Android Binder 1MB limit
+    }
+}

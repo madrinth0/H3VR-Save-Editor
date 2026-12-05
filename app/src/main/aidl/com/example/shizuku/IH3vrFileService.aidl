@@ -1,0 +1,13 @@
+package com.example.shizuku;
+
+interface IH3vrFileService {
+    void destroy();
+    boolean exists(String path);
+    boolean isDirectory(String path);
+    long getFileSize(String path);
+    String[] listEntries(String dirPath);
+    byte[] readFileChunk(String path, long offset, int length);
+    boolean writeFileChunk(String path, in byte[] data, boolean append);
+    boolean ensureParentDirs(String filePath);
+    boolean makeWorldReadWrite(String filePath);
+}

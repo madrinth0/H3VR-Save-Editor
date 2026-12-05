@@ -20,6 +20,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
@@ -70,6 +72,7 @@ private enum class ProgressFilter {
 fun ProgressScreen(
     inspected: InspectedProfileData,
     fileCount: Int,
+    lastUnlockSummary: String?,
     onToggleBool: (fileRelativePath: String, jsonPath: JsonPath, unlocked: Boolean) -> Unit,
     onUpdateTier: (fileRelativePath: String, jsonPath: JsonPath, newLevel: Long) -> Unit,
     onAddStringEntries: (fileRelativePath: String, jsonPath: JsonPath, rawInput: String) -> Unit,
@@ -80,6 +83,9 @@ fun ProgressScreen(
     onUnlockAllFreeplayLevels: () -> Unit,
     onMaxAllUpgradr: () -> Unit,
     onRepairVrTurning: (targetTurnMode: Long, resetComfortToggles: Boolean) -> Unit,
+    onSanitizeCorruptedSaves: () -> Unit,
+    onCopySaveSchema: () -> Unit,
+    onExportSaveSchema: () -> Unit,
     onOpenInspector: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -115,7 +121,7 @@ fun ProgressScreen(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // VR Turning Safeguard Repair Banner (shown automatically if TurnMode is None or out-of-range)
+        // VR Locomotion & Turning Repair Banner (catches invalid turnMode, teleportMode=5, smoothMoveMode=5, comfort toggles)
         inspected.turningIssue?.let { issue ->
             item {
                 Card(
@@ -138,13 +144,13 @@ fun ProgressScreen(
                                 tint = MaterialTheme.colorScheme.onErrorContainer
                             )
                             Text(
-                                text = "VR Turning Disabled (TurnMode = ${issue.currentTurnMode})",
+                                text = "Corrupted VR Locomotion / Turning Detected",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )
                         }
                         Text(
-                            text = "Detected a disabled or invalid TurnMode in ${issue.fileRelativePath}. CONFIGUR/VR settings are now protected from Unlock All. Tap below to restore turning immediately:",
+                            text = "Found invalid settings in ${issue.fileRelativePath} (${issue.summaryItems}). Settings.json.gz is now strictly protected from Unlock All. Tap below to restore valid VR movement & turning:",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
@@ -158,7 +164,7 @@ fun ProgressScreen(
                                     .heightIn(min = 48.dp)
                                     .testTag("repair_snap_turn_button")
                             ) {
-                                Text("Restore Snap Turn")
+                                Text("Repair (Snap Turn)")
                             }
                             OutlinedButton(
                                 onClick = { onRepairVrTurning(2L, true) },
@@ -166,8 +172,51 @@ fun ProgressScreen(
                                     .heightIn(min = 48.dp)
                                     .testTag("repair_smooth_turn_button")
                             ) {
-                                Text("Restore Smooth Turn")
+                                Text("Repair (Smooth Turn)")
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Corrupted Save Values Cleanup Card (fixes 999999 flags/workorders, bogus Bunker_2_* keys, MaxReachedHammerPos: 10.0)
+        if (inspected.corruptedValueCount > 0) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                    border = BorderStroke(1.dp, VendosAmber.copy(alpha = 0.6f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "${inspected.corruptedValueCount} Legacy Corrupted Value(s) Found",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                text = "Resets 999999 flag/work-order targets, removes invalid Bunker_2_* keys, and fixes firearm hammer states in Inventory.json.gz.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Button(
+                            onClick = onSanitizeCorruptedSaves,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("sanitize_corrupted_saves_button")
+                        ) {
+                            Text("Clean Now")
                         }
                     }
                 }
@@ -252,7 +301,41 @@ fun ProgressScreen(
                             }
                         }
 
-                        if (inspected.protectedSettingsFileCount > 0) {
+                        if (!lastUnlockSummary.isNullOrBlank()) {
+                            Text(
+                                text = lastUnlockSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VendosAmber
+                            )
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onCopySaveSchema,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("copy_save_schema_button")
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Copy Save Schema")
+                            }
+                            OutlinedButton(
+                                onClick = onExportSaveSchema,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("export_save_schema_button")
+                            ) {
+                                Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Export Schema .txt")
+                            }
+                        }
+
+                        if (inspected.totalProtectedFileCount > 0) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -264,7 +347,7 @@ fun ProgressScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "${inspected.protectedSettingsFileCount} VR/CONFIGUR settings file(s) protected from modification",
+                                    text = "${inspected.totalProtectedFileCount} VR settings & runtime/stats file(s) protected from auto-edit",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = VaultEmerald
                                 )

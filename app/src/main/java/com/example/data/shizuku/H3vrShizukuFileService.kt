@@ -103,4 +103,30 @@ class H3vrShizukuFileService : IH3vrFileService.Stub {
             true
         }.getOrDefault(false)
     }
+
+    override fun isPackageRunning(packageName: String): Boolean {
+        if (!PACKAGE_NAME_REGEX.matches(packageName)) return false
+        return runCatching {
+            val proc = ProcessBuilder("pidof", packageName)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().use { it.readText().trim() }
+            val exitCode = proc.waitFor()
+            exitCode == 0 && out.any { it.isDigit() }
+        }.getOrDefault(false)
+    }
+
+    override fun forceStopPackage(packageName: String): Boolean {
+        if (!PACKAGE_NAME_REGEX.matches(packageName)) return false
+        return runCatching {
+            val proc = ProcessBuilder("am", "force-stop", packageName)
+                .redirectErrorStream(true)
+                .start()
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+    }
+
+    companion object {
+        private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9_]+(\\.[a-zA-Z0-9_]+)+$")
+    }
 }

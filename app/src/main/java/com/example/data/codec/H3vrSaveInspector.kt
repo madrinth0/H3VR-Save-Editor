@@ -73,16 +73,39 @@ sealed interface DetectedUnlockField {
     ) : DetectedUnlockField
 }
 
+data class InvalidLocomotionField(
+    val key: String,
+    val path: JsonPath,
+    val currentValue: Long
+)
+
 /**
  * Read-only diagnostic surfaced when a VR settings / CONFIGUR file has a disabled or
- * out-of-range TurnMode (for example TurnMode == 0 or >= 4 from an earlier save edit).
+ * out-of-range locomotion/turning enum (e.g. TurnMode == 0 or >= 4, TeleportMode == 5,
+ * SmoothMoveMode == 5) plus comfort toggles that were flipped on by an earlier edit.
  */
 data class TurningIssueDiagnostic(
     val fileRelativePath: String,
-    val turnModePath: JsonPath,
-    val currentTurnMode: Long,
-    val suspiciousComfortFlags: List<Pair<String, JsonPath>>
-)
+    val turnModePath: JsonPath?,
+    val currentTurnMode: Long?,
+    val invalidLocomotionFields: List<InvalidLocomotionField> = emptyList(),
+    val suspiciousComfortFlags: List<Pair<String, JsonPath>> = emptyList()
+) {
+    val summaryItems: String
+        get() {
+            val parts = mutableListOf<String>()
+            if (currentTurnMode != null && (currentTurnMode <= 0L || currentTurnMode >= 4L)) {
+                parts.add("turnMode=$currentTurnMode")
+            }
+            for (f in invalidLocomotionFields) {
+                parts.add("${f.key}=${f.currentValue}")
+            }
+            if (suspiciousComfortFlags.isNotEmpty()) {
+                parts.add(suspiciousComfortFlags.joinToString(", ") { "${it.first}=true" })
+            }
+            return parts.joinToString(" • ")
+        }
+}
 
 data class InspectedProfileData(
     val currencies: List<DetectedNumericField>,
@@ -97,13 +120,18 @@ data class InspectedProfileData(
     val spawnrRecipes: List<DetectedUnlockField>,
     val otherFlags: List<DetectedUnlockField>,
     val protectedSettingsFileCount: Int = 0,
-    val turningIssue: TurningIssueDiagnostic? = null
+    val protectedRuntimeFileCount: Int = 0,
+    val turningIssue: TurningIssueDiagnostic? = null,
+    val corruptedValueCount: Int = 0
 ) {
     val totalProgressFields: Int
         get() = freeplayLevels.size + upgrades.size + purchases.size + gameProgress.size + otherFlags.size
 
     val totalHubFields: Int
         get() = merchants.size + loadouts.size + spawnrRecipes.size
+
+    val totalProtectedFileCount: Int
+        get() = protectedSettingsFileCount + protectedRuntimeFileCount
 
     val totalDetectedFields: Int
         get() = currencies.size + resources.size + progression.size + totalProgressFields + totalHubFields
@@ -122,7 +150,9 @@ data class InspectedProfileData(
             spawnrRecipes = emptyList(),
             otherFlags = emptyList(),
             protectedSettingsFileCount = 0,
-            turningIssue = null
+            protectedRuntimeFileCount = 0,
+            turningIssue = null,
+            corruptedValueCount = 0
         )
     }
 }
@@ -141,19 +171,27 @@ data class LoadedSaveFile(
 )
 
 /**
- * Inspects loaded H3VR2 .json.gz / .json save files and maps discovered JSON paths into:
- * - Economy (ATM cash, Squoins, VendOS resources: Meat, Metal, Mustard) & XP/Stats
- * - Freeplay Levels & Facility Sectors (Upper Reach, Offices, Warehouses, Hubs, Stilts, Bridge)
- * - UPGRADR Upgrades (Extract/Inventory/Meat/Mustard/Metal Capacity, Recycler Efficiency, Rigs)
- * - Purchases & Cosmetics (Gloves, Preorder Gear, Weapons, Attachments, SecCards)
- * - Game Progress (Campaign/Story flags, Certifications, Quests, Milestones, Cleared Runs)
- * - HUB Allies & Merchants (Starter Meat, Fashion Meat, Pocket Meat, Canned Meat, Hoarding Meat),
- *   Unlocked Loadouts, SpawnR Recipes, plus catch-all Other Flags
+ * Schema-aware inspector for H3VR2 .json.gz / .json save files under `footlong.base/`:
  *
- * CRITICAL SAFEGUARD:
- * VR settings / CONFIGUR files and locomotion/comfort/audio/graphics keys (TurnMode, TeleportMode,
- * CrouchToggle, SprintToggle, SeatedMode, etc.) are strictly excluded from save unlocking so
- * Unlock All can never disable VR turning or overwrite player comfort preferences.
+ * Exact real H3VR2 files handled directly:
+ * - `Economy.json.gz` -> `Data.Money`, `Data.Meat`, `Data.Metal`, `Data.Mustard`
+ * - `Experience.json.gz` -> `Data.Experience`
+ * - `Flags.json.gz` -> `Data.Flags["extref://footlong.base/FacilityFlag/..."]`:
+ *     * `BaseUpgrade/Store<X>` -> HUB Allies & Merchants (`StoreA`..`StoreE`)
+ *     * `BaseUpgrade/<Name>` -> UPGRADR Economy Upgrades (`ExtractCapacity`, `InventoryCapacity`, etc.)
+ *     * `LevelUnlock_<Name>` -> Facility Freeplay Levels (`LevelUnlock_Bunker_2_Offices`, etc.)
+ *     * Other `FacilityFlag/<Name>` -> Game Progress flags
+ * - `WorkOrders.json.gz` -> ONLY `Data.UnlockedWorkOrderGroups` (`ID_FashionMeat`, `ID_StarterMeat`, etc.)
+ *
+ * Strictly protected from auto-editing / Unlock All (viewable/editable only via raw Inspector):
+ * - `Settings.json.gz` (VR turning, locomotion, comfort, audio, graphics — scanned read-only for repair)
+ * - `Inventory.json.gz` (physical guns/firearm physics states like `MaxReachedHammerPos`)
+ * - `PlayStats.json.gz` (lifetime kills/playtime/deploy stats)
+ * - `FacilityRunHistory.json.gz` (past run history)
+ * - `PlayerHubState.json.gz` (live player health/pockets/hands)
+ * - `HubItemsAutosave.json.gz` (3D hub item transforms)
+ * - `Stores.json.gz` (randomized vendor shop shelf boxes)
+ * - `Cosmetics.json.gz` (equipped 3D cosmetic item transforms)
  */
 object H3vrSaveInspector {
 
@@ -165,9 +203,20 @@ object H3vrSaveInspector {
         "comfort", "keymap", "keybinds"
     )
 
+    private val protectedRuntimeFileBaseNames = setOf(
+        "inventory",
+        "playstats",
+        "facilityrunhistory",
+        "playerhubstate",
+        "hubitemsautosave",
+        "stores",
+        "cosmetics"
+    )
+
     private val settingsKeyTokens = setOf(
         "turn", "turning", "turnmode", "turnincrement", "turnspeed", "snapturn", "smoothturn",
         "analogturn", "analogturning", "teleport", "teleportmode", "locomotion", "smoothlocomotion",
+        "smoothmove", "smoothmovemode",
         "crouch", "crouching", "crouchtoggle", "sprint", "sprinttoggle", "jump", "jumping",
         "seated", "seatedmode", "standing", "stick", "stickorientation", "joystick", "thumbstick",
         "dominant", "handed", "handedness", "lefthanded", "righthanded",
@@ -201,17 +250,17 @@ object H3vrSaveInspector {
         "freeplay", "sandbox", "playground", "gamemode", "levelunlock", "unlockedlevel",
         "unlockedlevels", "freeplaylevels", "freeplaymaps", "freeplayscenes",
         "unlockedscenes", "unlockedmaps", "facility", "bunker",
-        "upperreach", "offices", "warehouse", "warehouses", "stilts", "bridge"
+        "upperreach", "offices", "warehouse", "warehouses", "habs", "stilts", "bridge"
     )
 
     private val freeplaySceneKeywords = listOf(
         "scene", "scenes", "map", "maps", "range", "ranges", "arena", "arenas",
         "sector", "sectors", "wing", "floor", "floors", "zone", "zones",
-        "levels", "location", "locations", "hubs"
+        "levels", "location", "locations"
     )
 
     private val upgradeKeywords = listOf(
-        "upgradr", "upgrade", "upgrades", "recycler", "recyclr", "storage", "capacity",
+        "upgradr", "upgrade", "upgrades", "baseupgrade", "recycler", "recyclr", "storage", "capacity",
         "extractcapacity", "inventorycapacity", "meatcapacity", "mustardcapacity", "metalcapacity",
         "efficiency", "stash", "vault", "bench", "workshop", "enhancement", "module", "modules",
         "rig", "expander", "slotcount", "maxslots", "slots", "facilityupgrade", "hubupgrade",
@@ -219,7 +268,7 @@ object H3vrSaveInspector {
     )
 
     private val purchaseKeywords = listOf(
-        "purchase", "purchases", "purchased", "bought", "owned", "store", "shopitem",
+        "purchase", "purchases", "purchased", "bought", "owned", "shopitem",
         "catalog", "weapon", "weapons", "firearm", "attachment", "attachments", "magazine",
         "magazines", "cosmetic", "cosmetics", "wardrobe", "skin", "skins", "glove", "gloves",
         "moneygloves", "preorder", "keycard", "keycards", "seccard", "seccards",
@@ -244,7 +293,7 @@ object H3vrSaveInspector {
         "ally", "allies", "hubally", "huballies", "merchant", "merchants", "hubmerchant",
         "vendor", "vendors", "trader", "traders", "booth", "booths", "kiosk", "npc",
         "dealer", "clerk", "shop", "shops",
-        "fashionmeat", "startermeat", "pocketmeat", "cannedmeat", "hoardingmeat", "fashion"
+        "fashionmeat", "startermeat", "pocketmeat", "cannedmeat", "hoardingmeat", "foremeat", "fashion"
     )
 
     private val loadoutKeywords = listOf(
@@ -282,13 +331,47 @@ object H3vrSaveInspector {
         "crouchtoggle", "sprinttoggle", "analogturning", "smoothlocomotion", "jumping", "crouching"
     )
 
+    fun fileBaseNameLower(relativePath: String): String {
+        val leaf = relativePath.substringAfterLast('/')
+        return leaf.substringBefore('.').lowercase(Locale.US)
+    }
+
     fun isSettingsOrConfigFile(relativePath: String): Boolean {
+        val base = fileBaseNameLower(relativePath)
+        if (base == "settings") return true
         val tokens = tokenize(relativePath.substringBeforeLast('.').substringBeforeLast('.'))
         if (tokens.any { it in settingsFileTokens }) return true
         val lower = relativePath.lowercase(Locale.US)
         return lower.contains("configur") || lower.contains("settings") ||
             lower.contains("userprefs") || lower.contains("playerprefs") ||
             lower.contains("locomotion") || lower.contains("vrconfig")
+    }
+
+    /**
+     * H3VR2 runtime, inventory physics, lifetime stats, run history, and store-shelf files that
+     * must NEVER be auto-mutated by Economy / Unlock All / Max Resources.
+     */
+    fun isProtectedRuntimeOrStatsFile(relativePath: String): Boolean {
+        return fileBaseNameLower(relativePath) in protectedRuntimeFileBaseNames
+    }
+
+    fun isProtectedFromAutoEdit(relativePath: String): Boolean {
+        return isSettingsOrConfigFile(relativePath) || isProtectedRuntimeOrStatsFile(relativePath)
+    }
+
+    fun isFlagsFile(file: LoadedSaveFile): Boolean {
+        val base = fileBaseNameLower(file.relativePath)
+        if (base == "flags") return true
+        val data = (file.root as? JsonNode.Obj)?.entries?.get("Data") as? JsonNode.Obj
+        val flags = data?.entries?.get("Flags") as? JsonNode.Obj
+        return flags != null && flags.entries.keys.any { it.startsWith("extref://") }
+    }
+
+    fun isWorkOrdersFile(file: LoadedSaveFile): Boolean {
+        val base = fileBaseNameLower(file.relativePath)
+        if (base == "workorders") return true
+        val data = (file.root as? JsonNode.Obj)?.entries?.get("Data") as? JsonNode.Obj
+        return data?.entries?.containsKey("UnlockedWorkOrderGroups") == true
     }
 
     fun isSettingsOrComfortKey(rawKey: String): Boolean {
@@ -310,14 +393,16 @@ object H3vrSaveInspector {
         val lower = "$combinedContext $rawKey".lowercase(Locale.US)
         val tokens = tokenize(lower)
         val suggested = when {
+            lower.contains("baseupgrade/store") -> 1L
+            lower.contains("levelunlock_") -> 1L
             "inventory" in tokens && ("capacity" in tokens || "slot" in tokens || "slots" in tokens || "upgrade" in tokens) -> 5L
             "ally" in tokens || "allies" in tokens || "merchant" in tokens || "trader" in tokens -> 5L
             "extract" in tokens || "meat" in tokens || "mustard" in tokens || "metal" in tokens ||
-                "recycler" in tokens || "recyclr" in tokens || "efficiency" in tokens ||
+                "recycler" in tokens || "recyclr" in tokens || "recycle" in tokens || "efficiency" in tokens ||
                 "capacity" in tokens || "storage" in tokens || "stash" in tokens || "vault" in tokens -> 10L
             else -> 10L
         }
-        return maxOf(suggested, currentLevel)
+        return if (currentLevel in 0L..50L) maxOf(suggested, currentLevel) else suggested
     }
 
     fun inspect(files: List<LoadedSaveFile>): InspectedProfileData {
@@ -345,8 +430,10 @@ object H3vrSaveInspector {
             otherFlags = otherFlags
         )
 
-        var protectedCount = 0
+        var protectedSettingsCount = 0
+        var protectedRuntimeCount = 0
         var turningIssue: TurningIssueDiagnostic? = null
+        val corruptedCount = H3vrCatalog.countCorruptedValues(files)
 
         for (file in files) {
             if (turningIssue == null) {
@@ -354,10 +441,28 @@ object H3vrSaveInspector {
             }
 
             if (isSettingsOrConfigFile(file.relativePath)) {
-                protectedCount++
+                protectedSettingsCount++
                 continue
             }
 
+            if (isProtectedRuntimeOrStatsFile(file.relativePath)) {
+                protectedRuntimeCount++
+                continue
+            }
+
+            // 1. Dedicated exact-schema handling for H3VR2 Flags.json.gz
+            if (isFlagsFile(file)) {
+                inspectRealFlagsFile(file, buckets)
+                continue
+            }
+
+            // 2. Dedicated exact-schema handling for H3VR2 WorkOrders.json.gz
+            if (isWorkOrdersFile(file)) {
+                inspectRealWorkOrdersFile(file, buckets)
+                continue
+            }
+
+            // 3. Dedicated exact-schema handling for H3VR2 Economy.json.gz & Experience.json.gz + generic walker
             val fileLower = file.relativePath.lowercase(Locale.US)
             val fileTokens = tokenize(file.relativePath)
             val fileHints = FileHints(
@@ -399,18 +504,113 @@ object H3vrSaveInspector {
             loadouts = loadouts.distinctBy { it.id },
             spawnrRecipes = recipes.distinctBy { it.id },
             otherFlags = otherFlags.distinctBy { it.id },
-            protectedSettingsFileCount = protectedCount,
-            turningIssue = turningIssue
+            protectedSettingsFileCount = protectedSettingsCount,
+            protectedRuntimeFileCount = protectedRuntimeCount,
+            turningIssue = turningIssue,
+            corruptedValueCount = corruptedCount
         )
     }
 
     /**
-     * Read-only scan for a broken TurnMode (e.g. 0 = None or >= 4 from an invalid value like 5)
-     * plus comfort toggles (SeatedMode, CrouchToggle, SprintToggle) that may have been flipped on.
+     * Exact parser for H3VR2's real `Flags.json.gz` structure:
+     * `{"Version": 0, "Data": {"Flags": { "extref://footlong.base/FacilityFlag/...": <int> }}}`
+     */
+    private fun inspectRealFlagsFile(file: LoadedSaveFile, buckets: UnlockBuckets) {
+        val rootObj = file.root as? JsonNode.Obj ?: return
+        val dataObj = rootObj.entries["Data"] as? JsonNode.Obj ?: return
+        val flagsObj = dataObj.entries["Flags"] as? JsonNode.Obj ?: return
+        val flagsPath = JsonPath.ROOT.child("Data").child("Flags")
+
+        for ((rawKey, valueNode) in flagsObj.entries) {
+            val num = valueNode as? JsonNode.Num ?: continue
+            val level = num.asLongOrNull() ?: continue
+            val childPath = flagsPath.child(rawKey)
+            val shortKey = rawKey
+                .removePrefix("extref://footlong.base/FacilityFlag/")
+                .removePrefix("extref://footlong.base/")
+            val shortLower = shortKey.lowercase(Locale.US)
+
+            val (category, label, maxCap) = when {
+                shortLower.startsWith("baseupgrade/store") -> {
+                    val storeCode = shortKey.substringAfterLast('/')
+                    val pretty = H3vrCatalog.prettyStoreFlagLabel(storeCode)
+                    Triple(UnlockCategory.MERCHANT, pretty, 1L)
+                }
+                shortLower.startsWith("baseupgrade/") -> {
+                    val upgradeName = shortKey.substringAfterLast('/')
+                    val cap = if (upgradeName.lowercase(Locale.US).contains("inventory")) 5L else 10L
+                    Triple(UnlockCategory.UPGRADE, prettifyKey(upgradeName), cap)
+                }
+                shortLower.startsWith("levelunlock_") -> {
+                    val levelSuffix = shortKey.removePrefix("LevelUnlock_")
+                    Triple(UnlockCategory.FREEPLAY_LEVEL, prettifyKey(levelSuffix), 1L)
+                }
+                else -> {
+                    Triple(UnlockCategory.GAME_PROGRESS, prettifyKey(shortKey.substringAfterLast('/')), 1L)
+                }
+            }
+
+            buckets.add(
+                DetectedUnlockField.TierLevel(
+                    id = "${file.relativePath}::${childPath.toDisplayString()}",
+                    fileRelativePath = file.relativePath,
+                    jsonPath = childPath,
+                    label = label,
+                    subtitle = "${file.displayName} • $shortKey",
+                    category = category,
+                    level = level,
+                    maxSuggested = maxCap
+                )
+            )
+        }
+    }
+
+    /**
+     * Exact parser for H3VR2's real `WorkOrders.json.gz` structure:
+     * Only exposes `Data.UnlockedWorkOrderGroups` (HUB Ally work-order groups like `ID_FashionMeat`),
+     * leaving `ObjectiveProgress` and `ObjectiveProgressTarget` untouched.
+     */
+    private fun inspectRealWorkOrdersFile(file: LoadedSaveFile, buckets: UnlockBuckets) {
+        val rootObj = file.root as? JsonNode.Obj ?: return
+        val dataObj = rootObj.entries["Data"] as? JsonNode.Obj ?: return
+        val groupsObj = dataObj.entries["UnlockedWorkOrderGroups"] as? JsonNode.Obj ?: return
+        val groupsPath = JsonPath.ROOT.child("Data").child("UnlockedWorkOrderGroups")
+
+        for ((rawKey, valueNode) in groupsObj.entries) {
+            val num = valueNode as? JsonNode.Num ?: continue
+            val level = num.asLongOrNull() ?: continue
+            val childPath = groupsPath.child(rawKey)
+            val shortKey = rawKey
+                .removePrefix("extref://footlong.base/")
+                .removePrefix("ID_")
+
+            buckets.add(
+                DetectedUnlockField.TierLevel(
+                    id = "${file.relativePath}::${childPath.toDisplayString()}",
+                    fileRelativePath = file.relativePath,
+                    jsonPath = childPath,
+                    label = "${prettifyKey(shortKey)} (Work Orders)",
+                    subtitle = "${file.displayName} • UnlockedWorkOrderGroups",
+                    category = UnlockCategory.MERCHANT,
+                    level = level,
+                    maxSuggested = 1L
+                )
+            )
+        }
+    }
+
+    /**
+     * Read-only scan for broken VR locomotion/turning enums in Settings.json.gz:
+     * - `turnMode` == 0 or < 0 or >= 4
+     * - `teleportMode` < 0 or >= 4 (e.g. corrupted to 5)
+     * - `smoothMoveMode` < 0 or >= 4 (e.g. corrupted to 5)
+     * plus comfort toggles (`seatedMode`, `crouchToggle`, `sprintToggle`) that may have been flipped on.
      */
     private fun detectTurningIssueInFile(file: LoadedSaveFile): TurningIssueDiagnostic? {
         var foundTurnPath: JsonPath? = null
         var foundTurnValue: Long? = null
+        var turnBroken = false
+        val invalidLoco = mutableListOf<InvalidLocomotionField>()
         val comfortFlags = mutableListOf<Pair<String, JsonPath>>()
 
         fun scan(node: JsonNode, path: JsonPath, depth: Int) {
@@ -422,11 +622,19 @@ object H3vrSaveInspector {
                         val childPath = path.child(k)
                         when (v) {
                             is JsonNode.Num -> {
-                                if (lower == "turnmode" || lower == "turn_mode" || lower == "turningmode") {
-                                    val lv = v.asLongOrNull()
-                                    if (lv != null && (lv == 0L || lv < 0L || lv >= 4L)) {
+                                val lv = v.asLongOrNull() ?: continue
+                                when (lower) {
+                                    "turnmode", "turn_mode", "turningmode" -> {
                                         foundTurnPath = childPath
                                         foundTurnValue = lv
+                                        if (lv <= 0L || lv >= 4L) {
+                                            turnBroken = true
+                                        }
+                                    }
+                                    "teleportmode", "teleport_mode", "smoothmovemode", "smooth_move_mode" -> {
+                                        if (lv < 0L || lv >= 4L) {
+                                            invalidLoco.add(InvalidLocomotionField(k, childPath, lv))
+                                        }
                                     }
                                 }
                             }
@@ -455,12 +663,13 @@ object H3vrSaveInspector {
         }
 
         scan(file.root, JsonPath.ROOT, 0)
-        val turnPath = foundTurnPath ?: return null
-        val turnVal = foundTurnValue ?: return null
+        if (!turnBroken && invalidLoco.isEmpty()) return null
+
         return TurningIssueDiagnostic(
             fileRelativePath = file.relativePath,
-            turnModePath = turnPath,
-            currentTurnMode = turnVal,
+            turnModePath = foundTurnPath,
+            currentTurnMode = foundTurnValue,
+            invalidLocomotionFields = invalidLoco,
             suspiciousComfortFlags = comfortFlags
         )
     }
@@ -631,12 +840,10 @@ object H3vrSaveInspector {
                     }
                 }
 
-                // Recurse over every key-value pair
                 for ((key, child) in node.entries) {
                     if (entryName != null && (key == valueKey || key == boolKey || key == tierKey)) {
                         continue
                     }
-                    // Strictly skip VR settings, turning, comfort, audio, graphics keys & subtrees
                     if (isSettingsOrComfortKey(key)) {
                         continue
                     }
@@ -666,8 +873,6 @@ object H3vrSaveInspector {
                                     (unlockCat == UnlockCategory.FREEPLAY_LEVEL && child.isIntegral && numVal in 0.0..20.0) ||
                                     (unlockCat == UnlockCategory.GAME_PROGRESS && child.isIntegral && (keyLower.contains("step") || keyLower.contains("stage") || keyLower.contains("chapter") || keyLower.contains("act") || keyLower.contains("tier")))
 
-                            // Note: MeatCapacity / MustardCapacity / MetalCapacity MUST be classified as UPGRADE,
-                            // NOT rejected by resourceKeywords! Only exclude pure XP/currency totals when not a capacity/upgrade.
                             val isPureCurrencyOrResource = !hasUpgradeGuardToken &&
                                 (matchesKeywords(keyLower, keyTokens, currencyKeywords) ||
                                     matchesKeywords(keyLower, keyTokens, resourceKeywords))
@@ -730,7 +935,6 @@ object H3vrSaveInspector {
                         is JsonNode.Arr -> {
                             val allStrings = child.items.all { it is JsonNode.Str }
                             val entries = if (allStrings) child.items.map { (it as JsonNode.Str).value } else emptyList()
-                            // Also inspect string entries themselves to catch arrays like "Unlocked": ["UpperReach", "Offices"]
                             val sampleHint = entries.take(8).joinToString(" ")
                             val unlockCat = classifyUnlock(
                                 rawKey = key,
@@ -847,7 +1051,6 @@ object H3vrSaveInspector {
     ): NumericCategory? {
         val keyLower = rawKey.lowercase(Locale.US)
         val keyTokens = tokenize(rawKey)
-        // Never treat upgrade/capacity/cap/limit/tier keys as currency or raw resources
         if (keyTokens.any { it in capacityOrUpgradeGuardTokens }) {
             return if (matchesKeywords(keyLower, keyTokens, progressionKeywords)) NumericCategory.PROGRESSION else null
         }
@@ -878,16 +1081,13 @@ object H3vrSaveInspector {
         hints: FileHints,
         allowCatchAll: Boolean
     ): UnlockCategory? {
-        // 1. Direct key name matches (most specific first)
         matchUnlockKeywords(rawKey)?.let { return it }
 
-        // 2. Parent JSON key context matches (excluding file name prefix)
         val pathOnlyContext = combinedRawContext.substringAfter(' ', missingDelimiterValue = "")
         if (pathOnlyContext.isNotBlank()) {
             matchUnlockKeywords(pathOnlyContext)?.let { return it }
         }
 
-        // 3. File-level hints
         return when {
             hints.isFreeplay -> UnlockCategory.FREEPLAY_LEVEL
             hints.isUpgrade -> UnlockCategory.UPGRADE

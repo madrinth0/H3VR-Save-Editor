@@ -12,22 +12,85 @@ data class CatalogEntry(
 data class CatalogMutationResult(
     val updatedFiles: List<LoadedSaveFile>,
     val injectedCount: Int,
-    val upgradedCount: Int
+    val upgradedCount: Int,
+    val cleanedCount: Int = 0
 )
 
 /**
- * Schema-adaptive H3VR2 progression catalog & injector.
+ * Exact H3VR2 progression catalog, injector, VR settings repairer, and corrupted-save sanitizer.
  *
- * H3VR2 often omits locked or level-0 items from save arrays/dictionaries (e.g., locked HUB
- * Allies like Fashion Meat, locked Facility Freeplay levels like Warehouses/Hubs/Stilts/Bridge,
- * or unpurchased UPGRADR upgrades like Inventory Capacity / Meat Capacity).
- *
- * This helper learns the exact naming style (prefix, suffix, casing, and value representation)
- * directly from the sibling entries already inside the user's save files, then injects missing
- * catalog entries and raises existing tiers to their real in-game caps — while strictly skipping
- * all CONFIGUR / VR settings files.
+ * Built directly around H3VR2's real `footlong.base/` save structure:
+ * - `Flags.json.gz` (`Data.Flags`):
+ *     * HUB Allies / Stores: `extref://footlong.base/FacilityFlag/BaseUpgrade/StoreA`..`StoreE`
+ *     * UPGRADR Economy: `extref://footlong.base/FacilityFlag/BaseUpgrade/ExtractCapacity` (10),
+ *       `InventoryCapacity` (5), `MeatCapacity` (10), `MustardCapacity` (10), `MetalCapacity` (10),
+ *       `RecyclerEfficiency` (10)
+ *     * Freeplay Levels: `extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_<N>_<Level>`
+ * - `WorkOrders.json.gz` (`Data.UnlockedWorkOrderGroups`):
+ *     * `extref://footlong.base/ID_Foremeat`, `ID_StarterMeat`, `ID_FashionMeat`,
+ *       `ID_PocketMeat`, `ID_CannedMeat`, `ID_HoardingMeat`
+ * - `Settings.json.gz` (`Data.Settings`):
+ *     * Never mutated by Unlock All; repaired only via explicit `repairVrTurning(...)`
  */
 object H3vrCatalog {
+
+    private const val FACILITY_FLAG_PREFIX = "extref://footlong.base/FacilityFlag/"
+    private const val FOOTLONG_PREFIX = "extref://footlong.base/"
+
+    /** Exact HUB Store / Ally upgrade flags in `Flags.json.gz -> Data.Flags`. */
+    val REAL_STORE_FLAGS: List<Pair<String, Long>> = listOf(
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreA" to 1L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreB" to 1L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreC" to 1L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreD" to 1L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/StoreE" to 1L
+    )
+
+    /** Exact HUB Ally work-order group keys in `WorkOrders.json.gz -> Data.UnlockedWorkOrderGroups`. */
+    val REAL_WORK_ORDER_GROUPS: List<String> = listOf(
+        "${FOOTLONG_PREFIX}ID_Foremeat",
+        "${FOOTLONG_PREFIX}ID_StarterMeat",
+        "${FOOTLONG_PREFIX}ID_FashionMeat",
+        "${FOOTLONG_PREFIX}ID_PocketMeat",
+        "${FOOTLONG_PREFIX}ID_CannedMeat",
+        "${FOOTLONG_PREFIX}ID_HoardingMeat"
+    )
+
+    /** Real numbered Facility / Bunker Freeplay level unlock keys in `Flags.json.gz -> Data.Flags`. */
+    val REAL_FREEPLAY_LEVEL_FLAGS: List<String> = listOf(
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_UpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_1_Warehouses",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Offices",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Warehouse",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Warehouses",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Warehouse",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_3_Habs",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_4_Habs",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_4_Stilts",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_5_Stilts",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_5_Bridge",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_6_Bridge"
+    )
+
+    /** Invalid level keys injected by an earlier prototype that copied `_2_` onto non-Floor-2 levels. */
+    val LEGACY_BOGUS_FLAG_KEYS: Set<String> = setOf(
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_UpperReach",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Warehouses",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Hubs",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Stilts",
+        "${FACILITY_FLAG_PREFIX}LevelUnlock_Bunker_2_Bridge"
+    )
+
+    /** Exact UPGRADR Economy upgrade flags in `Flags.json.gz -> Data.Flags`. */
+    val REAL_UPGRADR_FLAGS: List<Pair<String, Long>> = listOf(
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/ExtractCapacity" to 10L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/InventoryCapacity" to 5L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/MeatCapacity" to 10L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/MustardCapacity" to 10L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/MetalCapacity" to 10L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/RecyclerEfficiency" to 10L,
+        "${FACILITY_FLAG_PREFIX}BaseUpgrade/RecycleEfficiency" to 10L
+    )
 
     val HUB_ALLIES: List<CatalogEntry> = listOf(
         CatalogEntry("Starter Meat", listOf("Starter", "Meat"), setOf("startermeat", "starter")),
@@ -41,7 +104,7 @@ object H3vrCatalog {
         CatalogEntry("Upper Reach", listOf("Upper", "Reach"), setOf("upperreach", "upper_reach")),
         CatalogEntry("Offices", listOf("Offices"), setOf("offices", "office")),
         CatalogEntry("Warehouses", listOf("Warehouses"), setOf("warehouses", "warehouse")),
-        CatalogEntry("Hubs", listOf("Hubs"), setOf("hubs")),
+        CatalogEntry("Habs", listOf("Habs"), setOf("habs", "habitation")),
         CatalogEntry("Stilts", listOf("Stilts"), setOf("stilts", "stilt")),
         CatalogEntry("Bridge", listOf("Bridge"), setOf("bridge"))
     )
@@ -52,8 +115,18 @@ object H3vrCatalog {
         CatalogEntry("Meat Capacity", listOf("Meat", "Capacity"), setOf("meatcapacity"), defaultMaxTier = 10L),
         CatalogEntry("Mustard Capacity", listOf("Mustard", "Capacity"), setOf("mustardcapacity"), defaultMaxTier = 10L),
         CatalogEntry("Metal Capacity", listOf("Metal", "Capacity"), setOf("metalcapacity"), defaultMaxTier = 10L),
-        CatalogEntry("Recycler Efficiency", listOf("Recycler", "Efficiency"), setOf("recyclerefficiency", "recyclrefficiency"), defaultMaxTier = 10L)
+        CatalogEntry("Recycler Efficiency", listOf("Recycler", "Efficiency"), setOf("recyclerefficiency", "recyclrefficiency", "recycleefficiency"), defaultMaxTier = 10L)
     )
+
+    fun prettyStoreFlagLabel(storeCode: String): String = when (storeCode.lowercase(Locale.US)) {
+        "storea" -> "Store A (HUB Ally — Starter Meat)"
+        "storeb" -> "Store B (HUB Ally — Fashion Meat)"
+        "storec" -> "Store C (HUB Ally — Pocket Meat)"
+        "stored" -> "Store D (HUB Ally — Canned Meat)"
+        "storee" -> "Store E (HUB Ally — Hoarding Meat)"
+        "storef" -> "Store F (HUB Ally)"
+        else -> H3vrSaveInspector.prettifyKey(storeCode)
+    }
 
     private enum class WordCasing {
         PASCAL,
@@ -73,32 +146,213 @@ object H3vrCatalog {
     )
 
     fun injectAllHubAllies(files: List<LoadedSaveFile>): CatalogMutationResult {
-        return applyCatalogAcrossFiles(
-            files = files,
+        var injectedTotal = 0
+        var upgradedTotal = 0
+        var cleanedTotal = 0
+
+        val afterExact = files.map { file ->
+            when {
+                H3vrSaveInspector.isFlagsFile(file) -> {
+                    val res = mutateFlagsMap(file) { entries ->
+                        var injected = 0
+                        var upgraded = 0
+                        var cleaned = 0
+                        for ((flagKey, desired) in REAL_STORE_FLAGS) {
+                            val existing = entries[flagKey] as? JsonNode.Num
+                            val existingLong = existing?.asLongOrNull()
+                            when {
+                                existing == null -> {
+                                    entries[flagKey] = JsonNode.Num.ofLong(desired)
+                                    injected++
+                                }
+                                existingLong == null || existingLong <= 0L -> {
+                                    entries[flagKey] = JsonNode.Num.ofLong(desired)
+                                    upgraded++
+                                }
+                                existingLong > 10L -> {
+                                    entries[flagKey] = JsonNode.Num.ofLong(desired)
+                                    cleaned++
+                                }
+                            }
+                        }
+                        Triple(injected, upgraded, cleaned)
+                    }
+                    injectedTotal += res.injected
+                    upgradedTotal += res.upgraded
+                    cleanedTotal += res.cleaned
+                    res.file
+                }
+
+                H3vrSaveInspector.isWorkOrdersFile(file) -> {
+                    val res = mutateWorkOrderGroupsMap(file) { entries ->
+                        var injected = 0
+                        var upgraded = 0
+                        var cleaned = 0
+                        for (groupKey in REAL_WORK_ORDER_GROUPS) {
+                            val existing = entries[groupKey] as? JsonNode.Num
+                            val existingLong = existing?.asLongOrNull()
+                            when {
+                                existing == null -> {
+                                    entries[groupKey] = JsonNode.Num.ofLong(1L)
+                                    injected++
+                                }
+                                existingLong == null || existingLong <= 0L -> {
+                                    entries[groupKey] = JsonNode.Num.ofLong(1L)
+                                    upgraded++
+                                }
+                                existingLong > 1L -> {
+                                    entries[groupKey] = JsonNode.Num.ofLong(1L)
+                                    cleaned++
+                                }
+                            }
+                        }
+                        Triple(injected, upgraded, cleaned)
+                    }
+                    injectedTotal += res.injected
+                    upgradedTotal += res.upgraded
+                    cleanedTotal += res.cleaned
+                    res.file
+                }
+
+                else -> file
+            }
+        }
+
+        // Also run schema-adaptive fallback on any non-protected custom/generic files
+        val fallback = applyGenericCatalogAcrossFiles(
+            files = afterExact,
             catalog = HUB_ALLIES,
             emptyArrayKeyHints = listOf("allies", "ally", "merchants", "merchant", "traders", "trader", "hubmerchants", "huballies", "unlockedallies", "unlockedmerchants"),
             isUpgradeCatalog = false
         )
+
+        return CatalogMutationResult(
+            updatedFiles = fallback.updatedFiles,
+            injectedCount = injectedTotal + fallback.injectedCount,
+            upgradedCount = upgradedTotal + fallback.upgradedCount,
+            cleanedCount = cleanedTotal + fallback.cleanedCount
+        )
     }
 
     fun injectAllFreeplayLevels(files: List<LoadedSaveFile>): CatalogMutationResult {
-        return applyCatalogAcrossFiles(
-            files = files,
+        var injectedTotal = 0
+        var upgradedTotal = 0
+        var cleanedTotal = 0
+
+        val afterExact = files.map { file ->
+            if (!H3vrSaveInspector.isFlagsFile(file)) return@map file
+            val res = mutateFlagsMap(file) { entries ->
+                var injected = 0
+                var upgraded = 0
+                var cleaned = 0
+
+                // 1. Remove bogus legacy `_2_` level keys from earlier builds
+                for (bogus in LEGACY_BOGUS_FLAG_KEYS) {
+                    if (entries.remove(bogus) != null) {
+                        cleaned++
+                    }
+                }
+
+                // 2. Inject & normalize real numbered Bunker Freeplay level flags to 1
+                for (flagKey in REAL_FREEPLAY_LEVEL_FLAGS) {
+                    val existing = entries[flagKey] as? JsonNode.Num
+                    val existingLong = existing?.asLongOrNull()
+                    when {
+                        existing == null -> {
+                            entries[flagKey] = JsonNode.Num.ofLong(1L)
+                            injected++
+                        }
+                        existingLong == null || existingLong <= 0L -> {
+                            entries[flagKey] = JsonNode.Num.ofLong(1L)
+                            upgraded++
+                        }
+                        existingLong > 1L -> {
+                            entries[flagKey] = JsonNode.Num.ofLong(1L)
+                            cleaned++
+                        }
+                    }
+                }
+                Triple(injected, upgraded, cleaned)
+            }
+            injectedTotal += res.injected
+            upgradedTotal += res.upgraded
+            cleanedTotal += res.cleaned
+            res.file
+        }
+
+        val fallback = applyGenericCatalogAcrossFiles(
+            files = afterExact,
             catalog = FACILITY_FREEPLAY_LEVELS,
             emptyArrayKeyHints = listOf("freeplay", "freeplaylevels", "freeplaymaps", "freeplayscenes", "unlockedlevels", "unlockedscenes", "unlockedmaps", "facilitylevels"),
             isUpgradeCatalog = false
         )
+
+        return CatalogMutationResult(
+            updatedFiles = fallback.updatedFiles,
+            injectedCount = injectedTotal + fallback.injectedCount,
+            upgradedCount = upgradedTotal + fallback.upgradedCount,
+            cleanedCount = cleanedTotal + fallback.cleanedCount
+        )
     }
 
     fun injectAndMaxUpgradrUpgrades(files: List<LoadedSaveFile>): CatalogMutationResult {
-        return applyCatalogAcrossFiles(
-            files = files,
+        var injectedTotal = 0
+        var upgradedTotal = 0
+        var cleanedTotal = 0
+
+        val afterExact = files.map { file ->
+            if (!H3vrSaveInspector.isFlagsFile(file)) return@map file
+            val res = mutateFlagsMap(file) { entries ->
+                var injected = 0
+                var upgraded = 0
+                var cleaned = 0
+                for ((flagKey, cap) in REAL_UPGRADR_FLAGS) {
+                    val existing = entries[flagKey] as? JsonNode.Num
+                    val existingLong = existing?.asLongOrNull()
+                    when {
+                        existing == null -> {
+                            entries[flagKey] = JsonNode.Num.ofLong(cap)
+                            injected++
+                        }
+                        existingLong == null || existingLong < cap -> {
+                            entries[flagKey] = JsonNode.Num.ofLong(cap)
+                            upgraded++
+                        }
+                        existingLong > 50L -> {
+                            entries[flagKey] = JsonNode.Num.ofLong(cap)
+                            cleaned++
+                        }
+                    }
+                }
+                Triple(injected, upgraded, cleaned)
+            }
+            injectedTotal += res.injected
+            upgradedTotal += res.upgraded
+            cleanedTotal += res.cleaned
+            res.file
+        }
+
+        val fallback = applyGenericCatalogAcrossFiles(
+            files = afterExact,
             catalog = UPGRADR_ECONOMY_UPGRADES,
             emptyArrayKeyHints = listOf("upgrades", "upgradr", "economyupgrades", "facilityupgrades", "hubupgrades"),
             isUpgradeCatalog = true
         )
+
+        return CatalogMutationResult(
+            updatedFiles = fallback.updatedFiles,
+            injectedCount = injectedTotal + fallback.injectedCount,
+            upgradedCount = upgradedTotal + fallback.upgradedCount,
+            cleanedCount = cleanedTotal + fallback.cleanedCount
+        )
     }
 
+    /**
+     * Repairs broken VR locomotion & turning values in `Settings.json.gz`:
+     * - Sets `turnMode` to `targetTurnMode` (1 = Snap Turn, 2 = Smooth Turn)
+     * - Resets any out-of-range `teleportMode` / `smoothMoveMode` (e.g. `5`) back to `1`
+     * - Resets `seatedMode`, `crouchToggle`, `sprintToggle` back to `false` if requested
+     */
     fun repairVrTurning(
         files: List<LoadedSaveFile>,
         diagnostic: TurningIssueDiagnostic,
@@ -107,11 +361,21 @@ object H3vrCatalog {
     ): List<LoadedSaveFile> {
         return files.map { file ->
             if (file.relativePath != diagnostic.fileRelativePath) return@map file
-            var nextRoot = JsonAstCodec.setAtPath(
-                file.root,
-                diagnostic.turnModePath,
-                JsonNode.Num.ofLong(targetTurnMode)
-            )
+            var nextRoot = file.root
+            if (diagnostic.turnModePath != null) {
+                nextRoot = JsonAstCodec.setAtPath(
+                    nextRoot,
+                    diagnostic.turnModePath,
+                    JsonNode.Num.ofLong(targetTurnMode)
+                )
+            }
+            for (loco in diagnostic.invalidLocomotionFields) {
+                nextRoot = JsonAstCodec.setAtPath(
+                    nextRoot,
+                    loco.path,
+                    JsonNode.Num.ofLong(1L)
+                )
+            }
             if (resetComfortToggles) {
                 for ((_, flagPath) in diagnostic.suspiciousComfortFlags) {
                     nextRoot = JsonAstCodec.setAtPath(nextRoot, flagPath, JsonNode.Bool(false))
@@ -121,7 +385,334 @@ object H3vrCatalog {
         }
     }
 
-    private fun applyCatalogAcrossFiles(
+    /**
+     * Counts corrupted values left over from older heuristic builds across the user's save files:
+     * - `Flags.json.gz`: bogus `LevelUnlock_Bunker_2_<Name>` keys, `LevelUnlock_<Name>` > 1 (e.g. 999999),
+     *   `DefaultCosmeticsGranted` > 1, `BaseUpgrade/Store<X>` > 10
+     * - `WorkOrders.json.gz`: `UnlockedWorkOrderGroups` > 1 (e.g. 999999),
+     *   `ObjectiveProgress` / `ObjectiveProgressTarget` >= 99999
+     * - `Inventory.json.gz`: firearm `MaxReachedHammerPos` > 1.0 (e.g. 10.0)
+     * - `FacilityRunHistory.json.gz`: `depthLevel` or `score` >= 99999
+     */
+    fun countCorruptedValues(files: List<LoadedSaveFile>): Int {
+        var count = 0
+        for (file in files) {
+            val base = H3vrSaveInspector.fileBaseNameLower(file.relativePath)
+            val data = (file.root as? JsonNode.Obj)?.entries?.get("Data") as? JsonNode.Obj ?: continue
+            when (base) {
+                "flags" -> {
+                    val flags = data.entries["Flags"] as? JsonNode.Obj ?: continue
+                    for ((k, v) in flags.entries) {
+                        if (k in LEGACY_BOGUS_FLAG_KEYS) {
+                            count++
+                            continue
+                        }
+                        val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
+                        val kl = k.lowercase(Locale.US)
+                        if (kl.contains("levelunlock_") && lv > 1L) count++
+                        else if (kl.contains("defaultcosmeticsgranted") && lv > 1L) count++
+                        else if (kl.contains("baseupgrade/store") && lv > 10L) count++
+                        else if (lv >= 99_999L) count++
+                    }
+                }
+                "workorders" -> {
+                    val groups = data.entries["UnlockedWorkOrderGroups"] as? JsonNode.Obj
+                    if (groups != null) {
+                        for ((_, v) in groups.entries) {
+                            val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
+                            if (lv > 1L) count++
+                        }
+                    }
+                    for (mapKey in listOf("ObjectiveProgress", "ObjectiveProgressTarget")) {
+                        val obj = data.entries[mapKey] as? JsonNode.Obj ?: continue
+                        for ((_, v) in obj.entries) {
+                            val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
+                            if (lv >= 99_999L) count++
+                        }
+                    }
+                }
+                "inventory" -> {
+                    count += countInvalidHammerPositions(file.root)
+                }
+                "facilityrunhistory" -> {
+                    val runs = data.entries["Runs"] as? JsonNode.Arr ?: continue
+                    for (item in runs.items) {
+                        val runObj = item as? JsonNode.Obj ?: continue
+                        val dl = (runObj.entries["depthLevel"] as? JsonNode.Num)?.asLongOrNull()
+                        val sc = (runObj.entries["score"] as? JsonNode.Num)?.asLongOrNull()
+                        if (dl != null && dl >= 99_999L) count++
+                        if (sc != null && sc >= 99_999L) count++
+                    }
+                }
+            }
+        }
+        return count
+    }
+
+    /**
+     * Cleans corrupted values across `Flags.json.gz`, `WorkOrders.json.gz`, `Inventory.json.gz`,
+     * and `FacilityRunHistory.json.gz` without touching player progress or VR settings.
+     */
+    fun sanitizeCorruptedSaveValues(files: List<LoadedSaveFile>): CatalogMutationResult {
+        var cleanedTotal = 0
+        val updated = files.map { file ->
+            val base = H3vrSaveInspector.fileBaseNameLower(file.relativePath)
+            val rootObj = file.root as? JsonNode.Obj ?: return@map file
+            val dataObj = rootObj.entries["Data"] as? JsonNode.Obj ?: return@map file
+
+            when (base) {
+                "flags" -> {
+                    val res = mutateFlagsMap(file) { entries ->
+                        var cleaned = 0
+                        for (bogus in LEGACY_BOGUS_FLAG_KEYS) {
+                            if (entries.remove(bogus) != null) cleaned++
+                        }
+                        for (k in entries.keys.toList()) {
+                            val lv = (entries[k] as? JsonNode.Num)?.asLongOrNull() ?: continue
+                            val kl = k.lowercase(Locale.US)
+                            when {
+                                kl.contains("levelunlock_") && lv > 1L -> {
+                                    entries[k] = JsonNode.Num.ofLong(1L)
+                                    cleaned++
+                                }
+                                kl.contains("defaultcosmeticsgranted") && lv > 1L -> {
+                                    entries[k] = JsonNode.Num.ofLong(1L)
+                                    cleaned++
+                                }
+                                kl.contains("baseupgrade/store") && lv > 10L -> {
+                                    entries[k] = JsonNode.Num.ofLong(1L)
+                                    cleaned++
+                                }
+                                lv >= 99_999L -> {
+                                    entries[k] = JsonNode.Num.ofLong(1L)
+                                    cleaned++
+                                }
+                            }
+                        }
+                        Triple(0, 0, cleaned)
+                    }
+                    cleanedTotal += res.cleaned
+                    res.file
+                }
+
+                "workorders" -> {
+                    var fileCleaned = 0
+                    val nextData = LinkedHashMap(dataObj.entries)
+
+                    (nextData["UnlockedWorkOrderGroups"] as? JsonNode.Obj)?.let { groups ->
+                        val nextGroups = LinkedHashMap(groups.entries)
+                        var changed = false
+                        for ((k, v) in groups.entries) {
+                            val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
+                            if (lv > 1L) {
+                                nextGroups[k] = JsonNode.Num.ofLong(1L)
+                                fileCleaned++
+                                changed = true
+                            }
+                        }
+                        if (changed) nextData["UnlockedWorkOrderGroups"] = JsonNode.Obj(nextGroups)
+                    }
+
+                    for (mapKey in listOf("ObjectiveProgress", "ObjectiveProgressTarget")) {
+                        (nextData[mapKey] as? JsonNode.Obj)?.let { mapObj ->
+                            val nextMap = LinkedHashMap(mapObj.entries)
+                            var changed = false
+                            for ((k, v) in mapObj.entries) {
+                                val lv = (v as? JsonNode.Num)?.asLongOrNull() ?: continue
+                                if (lv >= 99_999L) {
+                                    nextMap[k] = JsonNode.Num.ofLong(1L)
+                                    fileCleaned++
+                                    changed = true
+                                }
+                            }
+                            if (changed) nextData[mapKey] = JsonNode.Obj(nextMap)
+                        }
+                    }
+
+                    if (fileCleaned > 0) {
+                        cleanedTotal += fileCleaned
+                        val nextRoot = LinkedHashMap(rootObj.entries)
+                        nextRoot["Data"] = JsonNode.Obj(nextData)
+                        file.copy(root = JsonNode.Obj(nextRoot), isDirty = true)
+                    } else {
+                        file
+                    }
+                }
+
+                "inventory" -> {
+                    val counter = MutationCounter()
+                    val nextRoot = clampInvalidHammerPositions(file.root, counter)
+                    if (counter.cleaned > 0) {
+                        cleanedTotal += counter.cleaned
+                        file.copy(root = nextRoot, isDirty = true)
+                    } else {
+                        file
+                    }
+                }
+
+                "facilityrunhistory" -> {
+                    val runs = dataObj.entries["Runs"] as? JsonNode.Arr ?: return@map file
+                    var fileCleaned = 0
+                    val nextRuns = runs.items.map { item ->
+                        val runObj = item as? JsonNode.Obj ?: return@map item
+                        val nextRun = LinkedHashMap(runObj.entries)
+                        var changed = false
+                        val dl = (runObj.entries["depthLevel"] as? JsonNode.Num)?.asLongOrNull()
+                        if (dl != null && dl >= 99_999L) {
+                            nextRun["depthLevel"] = JsonNode.Num.ofLong(1L)
+                            fileCleaned++
+                            changed = true
+                        }
+                        val sc = (runObj.entries["score"] as? JsonNode.Num)?.asLongOrNull()
+                        if (sc != null && sc >= 99_999L) {
+                            nextRun["score"] = JsonNode.Num.ofLong(1000L)
+                            fileCleaned++
+                            changed = true
+                        }
+                        if (changed) JsonNode.Obj(nextRun) else item
+                    }
+                    if (fileCleaned > 0) {
+                        cleanedTotal += fileCleaned
+                        val nextData = LinkedHashMap(dataObj.entries)
+                        nextData["Runs"] = JsonNode.Arr(nextRuns)
+                        val nextRoot = LinkedHashMap(rootObj.entries)
+                        nextRoot["Data"] = JsonNode.Obj(nextData)
+                        file.copy(root = JsonNode.Obj(nextRoot), isDirty = true)
+                    } else {
+                        file
+                    }
+                }
+
+                else -> file
+            }
+        }
+
+        return CatalogMutationResult(
+            updatedFiles = updated,
+            injectedCount = 0,
+            upgradedCount = 0,
+            cleanedCount = cleanedTotal
+        )
+    }
+
+    private fun countInvalidHammerPositions(node: JsonNode): Int {
+        var count = 0
+        when (node) {
+            is JsonNode.Obj -> {
+                for ((k, v) in node.entries) {
+                    if (k == "MaxReachedHammerPos" && v is JsonNode.Num) {
+                        val d = v.asDoubleOrNull()
+                        if (d != null && d > 1.0) count++
+                    } else if (v is JsonNode.Obj || v is JsonNode.Arr) {
+                        count += countInvalidHammerPositions(v)
+                    }
+                }
+            }
+            is JsonNode.Arr -> {
+                for (item in node.items) {
+                    if (item is JsonNode.Obj || item is JsonNode.Arr) {
+                        count += countInvalidHammerPositions(item)
+                    }
+                }
+            }
+            else -> Unit
+        }
+        return count
+    }
+
+    private fun clampInvalidHammerPositions(node: JsonNode, counter: MutationCounter): JsonNode {
+        return when (node) {
+            is JsonNode.Obj -> {
+                var changed = false
+                val next = LinkedHashMap<String, JsonNode>(node.entries.size)
+                for ((k, v) in node.entries) {
+                    if (k == "MaxReachedHammerPos" && v is JsonNode.Num) {
+                        val d = v.asDoubleOrNull()
+                        if (d != null && d > 1.0) {
+                            next[k] = JsonNode.Num.ofDouble(1.0)
+                            counter.cleaned++
+                            changed = true
+                            continue
+                        }
+                    }
+                    val nv = if (v is JsonNode.Obj || v is JsonNode.Arr) clampInvalidHammerPositions(v, counter) else v
+                    if (nv !== v) changed = true
+                    next[k] = nv
+                }
+                if (changed) JsonNode.Obj(next) else node
+            }
+            is JsonNode.Arr -> {
+                var changed = false
+                val next = node.items.map { item ->
+                    val nv = if (item is JsonNode.Obj || item is JsonNode.Arr) clampInvalidHammerPositions(item, counter) else item
+                    if (nv !== item) changed = true
+                    nv
+                }
+                if (changed) JsonNode.Arr(next) else node
+            }
+            else -> node
+        }
+    }
+
+    private data class MapMutationResult(
+        val file: LoadedSaveFile,
+        val injected: Int,
+        val upgraded: Int,
+        val cleaned: Int
+    )
+
+    private fun mutateFlagsMap(
+        file: LoadedSaveFile,
+        mutator: (LinkedHashMap<String, JsonNode>) -> Triple<Int, Int, Int>
+    ): MapMutationResult {
+        val rootObj = file.root as? JsonNode.Obj ?: return MapMutationResult(file, 0, 0, 0)
+        val dataObj = rootObj.entries["Data"] as? JsonNode.Obj ?: return MapMutationResult(file, 0, 0, 0)
+        val flagsObj = dataObj.entries["Flags"] as? JsonNode.Obj ?: return MapMutationResult(file, 0, 0, 0)
+
+        val mutableFlags = LinkedHashMap(flagsObj.entries)
+        val (injected, upgraded, cleaned) = mutator(mutableFlags)
+        if (injected == 0 && upgraded == 0 && cleaned == 0) {
+            return MapMutationResult(file, 0, 0, 0)
+        }
+        val nextData = LinkedHashMap(dataObj.entries)
+        nextData["Flags"] = JsonNode.Obj(mutableFlags)
+        val nextRoot = LinkedHashMap(rootObj.entries)
+        nextRoot["Data"] = JsonNode.Obj(nextData)
+        return MapMutationResult(
+            file = file.copy(root = JsonNode.Obj(nextRoot), isDirty = true),
+            injected = injected,
+            upgraded = upgraded,
+            cleaned = cleaned
+        )
+    }
+
+    private fun mutateWorkOrderGroupsMap(
+        file: LoadedSaveFile,
+        mutator: (LinkedHashMap<String, JsonNode>) -> Triple<Int, Int, Int>
+    ): MapMutationResult {
+        val rootObj = file.root as? JsonNode.Obj ?: return MapMutationResult(file, 0, 0, 0)
+        val dataObj = rootObj.entries["Data"] as? JsonNode.Obj ?: return MapMutationResult(file, 0, 0, 0)
+        val groupsObj = dataObj.entries["UnlockedWorkOrderGroups"] as? JsonNode.Obj
+            ?: return MapMutationResult(file, 0, 0, 0)
+
+        val mutableGroups = LinkedHashMap(groupsObj.entries)
+        val (injected, upgraded, cleaned) = mutator(mutableGroups)
+        if (injected == 0 && upgraded == 0 && cleaned == 0) {
+            return MapMutationResult(file, 0, 0, 0)
+        }
+        val nextData = LinkedHashMap(dataObj.entries)
+        nextData["UnlockedWorkOrderGroups"] = JsonNode.Obj(mutableGroups)
+        val nextRoot = LinkedHashMap(rootObj.entries)
+        nextRoot["Data"] = JsonNode.Obj(nextData)
+        return MapMutationResult(
+            file = file.copy(root = JsonNode.Obj(nextRoot), isDirty = true),
+            injected = injected,
+            upgraded = upgraded,
+            cleaned = cleaned
+        )
+    }
+
+    private fun applyGenericCatalogAcrossFiles(
         files: List<LoadedSaveFile>,
         catalog: List<CatalogEntry>,
         emptyArrayKeyHints: List<String>,
@@ -131,7 +722,10 @@ object H3vrCatalog {
         var upgradedTotal = 0
 
         val updatedFiles = files.map { file ->
-            if (H3vrSaveInspector.isSettingsOrConfigFile(file.relativePath)) {
+            if (H3vrSaveInspector.isProtectedFromAutoEdit(file.relativePath) ||
+                H3vrSaveInspector.isFlagsFile(file) ||
+                H3vrSaveInspector.isWorkOrdersFile(file)
+            ) {
                 return@map file
             }
             val counter = MutationCounter()
@@ -160,7 +754,7 @@ object H3vrCatalog {
         )
     }
 
-    private class MutationCounter(var injected: Int = 0, var upgraded: Int = 0)
+    private class MutationCounter(var injected: Int = 0, var upgraded: Int = 0, var cleaned: Int = 0)
 
     private fun transformNode(
         node: JsonNode,
@@ -194,7 +788,6 @@ object H3vrCatalog {
         counter: MutationCounter,
         depth: Int
     ): JsonNode {
-        // Case 1: Array of Strings (e.g. ["UpperReach", "Offices"] or ["StarterMeat", "PocketMeat"])
         if (arr.items.all { it is JsonNode.Str }) {
             val existingStrings = arr.items.map { (it as JsonNode.Str).value }
             val matchedPairs = existingStrings.mapNotNull { str ->
@@ -207,8 +800,6 @@ object H3vrCatalog {
                 hint in parentTokens || (hint.length > 5 && parentLower.contains(hint))
             }
 
-            // Only inject into an array if it already holds at least one sibling from this catalog,
-            // OR it is an empty string array whose key explicitly names this catalog.
             if (matchedPairs.isNotEmpty() || (existingStrings.isEmpty() && keyMatchesEmptyHint && !isUpgradeCatalog)) {
                 val style = matchedPairs.firstOrNull()?.let { (sample, entry) ->
                     inferStyle(sample, entry)
@@ -231,7 +822,6 @@ object H3vrCatalog {
             return arr
         }
 
-        // Case 2: Array of Objects (e.g. [{"Id": "StarterMeat", "Unlocked": true}] or [{"Id": "ExtractCapacity", "Level": 5}])
         if (arr.items.isNotEmpty() && arr.items.all { it is JsonNode.Obj }) {
             val objs = arr.items.map { it as JsonNode.Obj }
             val descriptorKey = findCommonDescriptorKey(objs)
@@ -271,7 +861,6 @@ object H3vrCatalog {
             }
         }
 
-        // Otherwise recurse into child containers
         var changed = false
         val newItems = arr.items.map { item ->
             val next = transformNode(item, parentKey, catalog, emptyArrayKeyHints, isUpgradeCatalog, counter, depth + 1)
@@ -290,7 +879,6 @@ object H3vrCatalog {
         counter: MutationCounter,
         depth: Int
     ): JsonNode {
-        // First recurse into children
         val nextEntries = LinkedHashMap<String, JsonNode>(obj.entries.size)
         var anyChildChanged = false
         for ((k, v) in obj.entries) {
@@ -303,8 +891,6 @@ object H3vrCatalog {
             nextEntries[k] = nextVal
         }
 
-        // Next check if this object itself is a sparse map of catalog entries
-        // e.g. {"StarterMeat": true, "PocketMeat": true} or {"ExtractCapacity": 5}
         val matchedKeys = nextEntries.entries.mapNotNull { (k, v) ->
             if (v !is JsonNode.Bool && v !is JsonNode.Num) return@mapNotNull null
             findMatchingCatalogEntry(k, catalog)?.let { Triple(k, v, it) }
@@ -315,7 +901,6 @@ object H3vrCatalog {
             val style = inferStyle(sample.first, sample.third)
             val matchedCanonicals = matchedKeys.map { it.third.displayName }.toMutableSet()
 
-            // First ensure all matched existing keys are unlocked / maxed to real cap
             for ((existingKey, existingVal, entry) in matchedKeys) {
                 when (existingVal) {
                     is JsonNode.Bool -> {
@@ -340,7 +925,6 @@ object H3vrCatalog {
                 }
             }
 
-            // Then inject missing catalog siblings in the exact same style and value type!
             val sampleIsBool = sample.second is JsonNode.Bool
             for (entry in catalog) {
                 if (entry.displayName in matchedCanonicals) continue
@@ -441,16 +1025,14 @@ object H3vrCatalog {
             if (stripped == compactCanonical || stripped.endsWith(compactCanonical)) {
                 return entry
             }
-            // Match multi-word entries when all canonical words appear in tokens
             val canonicalLowerWords = entry.words.map { it.lowercase(Locale.US) }
             if (canonicalLowerWords.size >= 2 && canonicalLowerWords.all { it in tokens }) {
                 return entry
             }
-            // Match single-word entries or explicit match tokens (avoid overly loose match on "hubs")
             if (entry.matchTokens.any { token ->
                     val clean = token.replace("_", "")
-                    if (clean == "hubs") {
-                        stripped == "hubs" || stripped.endsWith("hubs") || "hubs" in tokens
+                    if (clean == "habs") {
+                        stripped == "habs" || stripped.endsWith("habs") || "habs" in tokens
                     } else {
                         stripped == clean || stripped.endsWith(clean) || (clean.length >= 6 && stripped.contains(clean)) || clean in tokens
                     }

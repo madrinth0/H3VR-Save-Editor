@@ -15,6 +15,7 @@ import com.example.data.codec.JsonNode
 import com.example.data.codec.JsonPath
 import com.example.data.codec.LoadedSaveFile
 import com.example.data.codec.NumericCategory
+import com.example.data.codec.SaveSchemaDumper
 import com.example.data.codec.TurningIssueDiagnostic
 import com.example.data.codec.UnlockCategory
 import com.example.data.shizuku.ShizukuBridge
@@ -81,6 +82,8 @@ data class EditorUiState(
     val updateRepoSlug: String = "",
     val updateState: UpdateState = UpdateState.Idle,
     val updateBannerDismissed: Boolean = false,
+    val isH3vrRunning: Boolean = false,
+    val lastUnlockSummary: String? = null,
     val isBusy: Boolean = false,
     val busyMessage: String = "",
     val errorMessage: String? = null,
@@ -143,6 +146,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val backups = runCatching { backupVault.listBackups() }.getOrDefault(emptyList())
             val shizukuNow = shizukuBridge.refreshStatusAsync()
             val allFilesNow = safRepository.hasAllFilesAccess()
+            val h3vrRunningNow = if (shizukuNow == ShizukuStatus.READY) {
+                shizukuBridge.isPackageRunning(H3VR2_PACKAGE)
+            } else {
+                false
+            }
             val effectiveRepo = settings.customUpdateRepo.ifBlank { updateManager.defaultRepoSlug() }
 
             _uiState.update {
@@ -153,7 +161,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     updateRepoSlug = effectiveRepo,
                     backups = backups,
                     shizukuStatus = shizukuNow,
-                    hasAllFilesAccess = allFilesNow
+                    hasAllFilesAccess = allFilesNow,
+                    isH3vrRunning = h3vrRunningNow
                 )
             }
 
@@ -219,6 +228,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val shizukuNow = shizukuBridge.refreshStatusAsync()
             val allFilesNow = safRepository.hasAllFilesAccess()
             val canInstallNow = updateManager.canRequestPackageInstalls()
+            val h3vrRunningNow = if (shizukuNow == ShizukuStatus.READY) {
+                shizukuBridge.isPackageRunning(H3VR2_PACKAGE)
+            } else {
+                false
+            }
             val prev = _uiState.value
             val newlyGranted = (!prev.hasAllFilesAccess && allFilesNow) ||
                 (prev.shizukuStatus != ShizukuStatus.READY && shizukuNow == ShizukuStatus.READY)
@@ -231,6 +245,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 current.copy(
                     shizukuStatus = shizukuNow,
                     hasAllFilesAccess = allFilesNow,
+                    isH3vrRunning = h3vrRunningNow,
                     updateState = updatedUpdateState
                 )
             }
@@ -282,6 +297,64 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 preferredProfileId = _uiState.value.activeProfile?.id,
                 userInitiated = true
             )
+        }
+    }
+
+    fun forceStopH3vr() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isBusy = true, busyMessage = "Closing H3VR2 safely via Shizuku...") }
+            val ok = shizukuBridge.forceStopPackage(H3VR2_PACKAGE)
+            delay(350L)
+            val stillRunning = shizukuBridge.isPackageRunning(H3VR2_PACKAGE)
+            _uiState.update {
+                it.copy(
+                    isH3vrRunning = stillRunning,
+                    isBusy = false,
+                    busyMessage = "",
+                    snackbarMessage = if (ok && !stillRunning) {
+                        "H3VR2 closed. Your save edits will not be overwritten by the game."
+                    } else {
+                        "Could not verify H3VR2 closed — quit H3VR2 from Quest Home before saving."
+                    }
+                )
+            }
+        }
+    }
+
+    fun buildSaveSchemaAsync(onResult: (String) -> Unit) {
+        val state = _uiState.value
+        viewModelScope.launch(Dispatchers.Default) {
+            val report = SaveSchemaDumper.buildReport(
+                profileTitle = state.activeProfile?.displayTitle.orEmpty(),
+                allEntries = state.allEntries,
+                loadedFiles = state.loadedFiles,
+                parseWarnings = state.parseWarnings
+            )
+            withContext(Dispatchers.Main) {
+                onResult(report)
+            }
+        }
+    }
+
+    fun exportSaveSchema(destinationUri: Uri) {
+        val state = _uiState.value
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val report = withContext(Dispatchers.Default) {
+                    SaveSchemaDumper.buildReport(
+                        profileTitle = state.activeProfile?.displayTitle.orEmpty(),
+                        allEntries = state.allEntries,
+                        loadedFiles = state.loadedFiles,
+                        parseWarnings = state.parseWarnings
+                    )
+                }
+                safRepository.exportBytes(destinationUri, report.toByteArray(StandardCharsets.UTF_8))
+                _uiState.update {
+                    it.copy(snackbarMessage = "Exported Deep Save Schema (${report.length / 1024} KB).")
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(errorMessage = "Schema export failed: ${e.message}") }
+            }
         }
     }
 
@@ -414,6 +487,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectInspectorFile(relativePath: String?) {
         _uiState.update { it.copy(selectedInspectorFilePath = relativePath) }
+    }
+
+    fun showMessage(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
     }
 
     fun clearSnackbar() {
@@ -649,7 +726,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         loadedFiles = updatedFiles,
                         inspected = inspected,
-                        snackbarMessage = "Restored VR Turning to $modeName. Tap 'Save to Headset' to apply."
+                        snackbarMessage = "Restored VR Locomotion & $modeName in ${diagnostic.fileRelativePath}. Tap 'Save to Headset' to apply."
+                    )
+                }
+            }
+        }
+    }
+
+    fun sanitizeCorruptedSaveValues() {
+        viewModelScope.launch(Dispatchers.Default) {
+            mutationMutex.withLock {
+                val res = H3vrCatalog.sanitizeCorruptedSaveValues(_uiState.value.loadedFiles)
+                val inspected = H3vrSaveInspector.inspect(res.updatedFiles)
+                val msg = if (res.cleanedCount > 0) {
+                    "Cleaned ${res.cleanedCount} corrupted save value(s) across your profile. Tap 'Save to Headset' to apply."
+                } else {
+                    "No corrupted save values found."
+                }
+                _uiState.update {
+                    it.copy(
+                        loadedFiles = res.updatedFiles,
+                        inspected = inspected,
+                        lastUnlockSummary = msg,
+                        snackbarMessage = msg
                     )
                 }
             }
@@ -735,7 +834,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 val tiersByFile = tiers.groupBy { it.fileRelativePath }
                 var touchedTogglesOrTiers = 0
                 var workingFiles = _uiState.value.loadedFiles.map { file ->
-                    if (H3vrSaveInspector.isSettingsOrConfigFile(file.relativePath)) {
+                    if (H3vrSaveInspector.isProtectedFromAutoEdit(file.relativePath)) {
                         return@map file
                     }
                     val fileToggles = togglesByFile[file.relativePath].orEmpty()
@@ -764,39 +863,54 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
                 var injectedTotal = 0
                 var catalogUpgradedTotal = 0
+                var cleanedTotal = 0
 
                 if (injectAllies) {
                     val res = H3vrCatalog.injectAllHubAllies(workingFiles)
                     workingFiles = res.updatedFiles
                     injectedTotal += res.injectedCount
                     catalogUpgradedTotal += res.upgradedCount
+                    cleanedTotal += res.cleanedCount
                 }
                 if (injectFreeplay) {
                     val res = H3vrCatalog.injectAllFreeplayLevels(workingFiles)
                     workingFiles = res.updatedFiles
                     injectedTotal += res.injectedCount
                     catalogUpgradedTotal += res.upgradedCount
+                    cleanedTotal += res.cleanedCount
                 }
                 if (injectUpgrades) {
                     val res = H3vrCatalog.injectAndMaxUpgradrUpgrades(workingFiles)
                     workingFiles = res.updatedFiles
                     injectedTotal += res.injectedCount
                     catalogUpgradedTotal += res.upgradedCount
+                    cleanedTotal += res.cleanedCount
                 }
 
-                val totalModified = touchedTogglesOrTiers + injectedTotal + catalogUpgradedTotal
+                val totalModified = touchedTogglesOrTiers + injectedTotal + catalogUpgradedTotal + cleanedTotal
+                val modifiedFileNames = workingFiles
+                    .filter { wf ->
+                        val prev = _uiState.value.loadedFiles.firstOrNull { it.relativePath == wf.relativePath }
+                        prev != null && wf.root !== prev.root
+                    }
+                    .map { it.displayName }
+
                 val inspected = H3vrSaveInspector.inspect(workingFiles)
                 val statusMsg = if (totalModified == 0) {
-                    "All detected $label entries are already unlocked & maxed."
-                } else if (injectedTotal > 0) {
-                    "Unlocked/maxed $totalModified item(s) (+$injectedTotal missing IDs injected; VR settings untouched)."
+                    "All matching $label entries are already unlocked across ${workingFiles.size} file(s)."
                 } else {
-                    "Unlocked & maxed $totalModified item(s) (VR turning & CONFIGUR settings untouched)."
+                    val detailParts = buildList {
+                        if (injectedTotal > 0) add("+$injectedTotal injected")
+                        if (cleanedTotal > 0) add("$cleanedTotal cleaned")
+                    }
+                    val detailSuffix = if (detailParts.isNotEmpty()) " (${detailParts.joinToString(", ")})" else ""
+                    "Updated $totalModified item(s)$detailSuffix in ${modifiedFileNames.joinToString(", ")}. VR settings & stats untouched."
                 }
                 _uiState.update {
                     it.copy(
                         loadedFiles = workingFiles,
                         inspected = inspected,
+                        lastUnlockSummary = statusMsg,
                         snackbarMessage = statusMsg
                     )
                 }
@@ -896,6 +1010,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
             _uiState.update { it.copy(isBusy = true, busyMessage = "Compressing & writing .json.gz saves...", errorMessage = null) }
             try {
+                // If H3VR2 is currently running and Shizuku is ready, force-stop it first so the game's
+                // in-memory state doesn't overwrite our newly written saves when you return to H3VR2!
+                val wasRunning = if (shizukuBridge.refreshStatus() == ShizukuStatus.READY) {
+                    shizukuBridge.isPackageRunning(H3VR2_PACKAGE)
+                } else {
+                    false
+                }
+                if (wasRunning) {
+                    _uiState.update { it.copy(busyMessage = "Closing running H3VR2 so saves stick...") }
+                    shizukuBridge.forceStopPackage(H3VR2_PACKAGE)
+                    delay(350L)
+                }
+
                 if (state.autoBackupBeforeSave && state.activeProfile != null && state.allEntries.isNotEmpty()) {
                     backupVault.createSnapshot(
                         profile = state.activeProfile,
@@ -1498,6 +1625,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         parts.add("$fileCount files")
         return parts.joinToString(" • ")
+    }
+
+    companion object {
+        const val H3VR2_PACKAGE = "com.rustltd.h3vr2"
     }
 }
 

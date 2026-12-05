@@ -254,6 +254,16 @@ class ShizukuBridge(private val context: Context) {
         svc.makeWorldReadWrite(path)
     }
 
+    suspend fun isPackageRunning(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        val svc = ensureConnected() ?: return@withContext false
+        runCatching { svc.isPackageRunning(packageName) }.getOrDefault(false)
+    }
+
+    suspend fun forceStopPackage(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        val svc = ensureConnected() ?: return@withContext false
+        runCatching { svc.forceStopPackage(packageName) }.getOrDefault(false)
+    }
+
     fun close() {
         bridgeScope.cancel()
         runCatching {

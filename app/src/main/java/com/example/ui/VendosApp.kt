@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -178,6 +181,27 @@ fun VendosApp(
         if (uri != null && filePath != null) {
             viewModel.exportDecompressedJson(filePath, uri)
         }
+    }
+
+    val exportSchemaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportSaveSchema(uri)
+        }
+    }
+
+    val copySaveSchemaToClipboard: () -> Unit = {
+        viewModel.buildSaveSchemaAsync { report ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("H3VR2 Save Schema", report))
+            viewModel.showMessage("Copied Deep Save Schema (${report.length / 1024} KB) to clipboard!")
+        }
+    }
+
+    val launchExportSchema: () -> Unit = {
+        val slotName = state.activeProfile?.id ?: "Profile"
+        exportSchemaLauncher.launch("H3VR2_${slotName}_Schema.txt")
     }
 
     LaunchedEffect(state.snackbarMessage) {
@@ -397,6 +421,46 @@ fun VendosApp(
                             }
                         }
 
+                        // H3VR2 Running Guard Banner (prevents in-memory game from overwriting disk saves!)
+                        AnimatedVisibility(visible = state.isConnected && state.isH3vrRunning) {
+                            Surface(color = MaterialTheme.colorScheme.tertiaryContainer) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Warning,
+                                            contentDescription = null,
+                                            tint = VendosAmber,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = "H3VR2 is running in the background — close it before saving so it doesn't overwrite your edits.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Button(
+                                        onClick = { viewModel.forceStopH3vr() },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("force_stop_h3vr_button")
+                                    ) {
+                                        Text("Close H3VR2")
+                                    }
+                                }
+                            }
+                        }
+
                         // Inline Error Banner
                         AnimatedVisibility(visible = state.isConnected && !state.errorMessage.isNullOrBlank()) {
                             Surface(color = MaterialTheme.colorScheme.errorContainer) {
@@ -509,6 +573,7 @@ fun VendosApp(
                                     EditorTab.PROGRESS -> ProgressScreen(
                                         inspected = state.inspected,
                                         fileCount = state.loadedFiles.size,
+                                        lastUnlockSummary = state.lastUnlockSummary,
                                         onToggleBool = { file, path, unlocked ->
                                             viewModel.toggleBoolField(file, path, unlocked)
                                         },
@@ -529,6 +594,9 @@ fun VendosApp(
                                         onRepairVrTurning = { turnMode, resetComfort ->
                                             viewModel.repairVrTurning(turnMode, resetComfort)
                                         },
+                                        onSanitizeCorruptedSaves = { viewModel.sanitizeCorruptedSaveValues() },
+                                        onCopySaveSchema = copySaveSchemaToClipboard,
+                                        onExportSaveSchema = launchExportSchema,
                                         onOpenInspector = { viewModel.selectTab(EditorTab.INSPECTOR) }
                                     )
 
@@ -570,7 +638,9 @@ fun VendosApp(
                                             exportJsonLauncher.launch(
                                                 if (suggested.endsWith(".json")) suggested else "$suggested.json"
                                             )
-                                        }
+                                        },
+                                        onCopySaveSchema = copySaveSchemaToClipboard,
+                                        onExportSaveSchema = launchExportSchema
                                     )
 
                                     EditorTab.BACKUPS -> BackupsScreen(

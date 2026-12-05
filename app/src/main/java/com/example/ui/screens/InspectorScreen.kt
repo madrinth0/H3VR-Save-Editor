@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
@@ -42,6 +43,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -97,6 +99,8 @@ fun InspectorScreen(
     onApplyRawJson: (fileRelativePath: String, rawText: String, onResult: (String?) -> Unit) -> Unit,
     onRevertFile: (fileRelativePath: String) -> Unit,
     onExportJson: (fileRelativePath: String) -> Unit,
+    onCopySaveSchema: () -> Unit,
+    onExportSaveSchema: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val activeFile = files.firstOrNull { it.relativePath == selectedFilePath }
@@ -111,6 +115,8 @@ fun InspectorScreen(
                     parseWarnings = parseWarnings,
                     selectedFilePath = activeFile?.relativePath ?: files.firstOrNull()?.relativePath,
                     onSelectFile = { onSelectFile(it) },
+                    onCopySaveSchema = onCopySaveSchema,
+                    onExportSaveSchema = onExportSaveSchema,
                     modifier = Modifier
                         .width(300.dp)
                         .fillMaxHeight()
@@ -164,6 +170,8 @@ fun InspectorScreen(
                     parseWarnings = parseWarnings,
                     selectedFilePath = null,
                     onSelectFile = { onSelectFile(it) },
+                    onCopySaveSchema = onCopySaveSchema,
+                    onExportSaveSchema = onExportSaveSchema,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -177,6 +185,8 @@ private fun FileListPane(
     parseWarnings: List<String>,
     selectedFilePath: String?,
     onSelectFile: (String) -> Unit,
+    onCopySaveSchema: () -> Unit,
+    onExportSaveSchema: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -185,15 +195,43 @@ private fun FileListPane(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text(
-                text = "Save Archives (${files.size})",
-                style = MaterialTheme.typography.titleMedium
-            )
-            Text(
-                text = "Tap any .json.gz or .json archive to edit values or raw JSON",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Save Archives (${files.size})",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onCopySaveSchema,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("inspector_copy_schema_button"),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy Schema", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onExportSaveSchema,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("inspector_export_schema_button"),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Export .txt", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Text(
+                    text = "Tap any .json.gz or .json archive to edit values or raw JSON",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         if (files.isEmpty()) {

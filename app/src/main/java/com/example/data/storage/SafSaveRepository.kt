@@ -441,9 +441,43 @@ class SafSaveRepository(
         when {
             profile.treeUriString.startsWith("$SCHEME_SHIZUKU://") -> {
                 collectShizukuFilesRecursive(profile.rootDocumentId, "", allEntries)
+                // Also inspect non-profile sibling files in parent SaveData/ folder (e.g. Global/Account/Unlocks)
+                if (PROFILE_REGEX.matches(profile.folderName)) {
+                    val parentDir = profile.rootDocumentId.trimEnd('/').substringBeforeLast('/', "")
+                    if (parentDir.isNotBlank()) {
+                        for (entry in shizukuBridge.listEntries(parentDir)) {
+                            if (!entry.isDirectory) {
+                                val fullPath = "$parentDir/${entry.name}"
+                                allEntries.add(
+                                    RawProfileEntry(
+                                        relativePath = "../${entry.name}",
+                                        displayName = entry.name,
+                                        documentUriString = buildShizukuUri(fullPath),
+                                        sizeBytes = entry.sizeBytes
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
             }
             profile.treeUriString.startsWith("file://") -> {
-                collectLocalFilesRecursive(File(profile.rootDocumentId), "", allEntries)
+                val rootDir = File(profile.rootDocumentId)
+                collectLocalFilesRecursive(rootDir, "", allEntries)
+                if (PROFILE_REGEX.matches(profile.folderName)) {
+                    rootDir.parentFile?.listFiles()?.forEach { sibling ->
+                        if (sibling.isFile) {
+                            allEntries.add(
+                                RawProfileEntry(
+                                    relativePath = "../${sibling.name}",
+                                    displayName = sibling.name,
+                                    documentUriString = Uri.fromFile(sibling).toString(),
+                                    sizeBytes = sibling.length()
+                                )
+                            )
+                        }
+                    }
+                }
             }
             else -> {
                 collectFilesRecursive(Uri.parse(profile.treeUriString), profile.rootDocumentId, "", allEntries)
@@ -461,33 +495,40 @@ class SafSaveRepository(
 
         for (entry in sortedEntries) {
             yield()
-            if (isSaveFileName(entry.displayName)) {
-                if (entry.sizeBytes > MAX_EDITABLE_FILE_BYTES) {
-                    warnings.add("${entry.relativePath}: Skipped large archive (${entry.sizeBytes / (1024 * 1024)} MB)")
+            val knownJsonExt = isSaveFileName(entry.displayName)
+            val probeUnknownExt = !knownJsonExt && !isObviouslyBinaryMedia(entry.displayName) && entry.sizeBytes in 1L..MAX_SNIFF_FILE_BYTES
+            if (!knownJsonExt && !probeUnknownExt) continue
+
+            if (entry.sizeBytes > MAX_EDITABLE_FILE_BYTES) {
+                warnings.add("${entry.relativePath}: Skipped large archive (${entry.sizeBytes / (1024 * 1024)} MB)")
+                continue
+            }
+            try {
+                val bytes = readBytes(Uri.parse(entry.documentUriString))
+                if (bytes.size > MAX_EDITABLE_FILE_BYTES) {
+                    warnings.add("${entry.relativePath}: Skipped large archive (${bytes.size / (1024 * 1024)} MB)")
                     continue
                 }
-                try {
-                    val bytes = readBytes(Uri.parse(entry.documentUriString))
-                    if (bytes.size > MAX_EDITABLE_FILE_BYTES) {
-                        warnings.add("${entry.relativePath}: Skipped large archive (${bytes.size / (1024 * 1024)} MB)")
-                        continue
-                    }
-                    val decoded = GzipJsonCodec.decode(bytes)
-                    editableFiles.add(
-                        LoadedSaveFile(
-                            relativePath = entry.relativePath,
-                            displayName = entry.displayName,
-                            documentUriString = entry.documentUriString,
-                            root = decoded.root,
-                            originalRoot = decoded.root,
-                            isGzipped = decoded.wasGzipped,
-                            rawByteSize = decoded.rawByteSize,
-                            decodedTextSize = decoded.decodedTextSize,
-                            originalPrettyPrinted = decoded.originalPrettyPrinted,
-                            isDirty = false
-                        )
+                if (!knownJsonExt && !looksLikeJsonOrGzip(bytes)) {
+                    continue
+                }
+                val decoded = GzipJsonCodec.decode(bytes)
+                editableFiles.add(
+                    LoadedSaveFile(
+                        relativePath = entry.relativePath,
+                        displayName = entry.displayName,
+                        documentUriString = entry.documentUriString,
+                        root = decoded.root,
+                        originalRoot = decoded.root,
+                        isGzipped = decoded.wasGzipped,
+                        rawByteSize = decoded.rawByteSize,
+                        decodedTextSize = decoded.decodedTextSize,
+                        originalPrettyPrinted = decoded.originalPrettyPrinted,
+                        isDirty = false
                     )
-                } catch (e: Exception) {
+                )
+            } catch (e: Exception) {
+                if (knownJsonExt) {
                     warnings.add("${entry.relativePath}: ${e.message ?: "Unreadable JSON archive"}")
                 }
             }
@@ -782,6 +823,37 @@ class SafSaveRepository(
         return lower.endsWith(".json.gz") || lower.endsWith(".json") || lower.endsWith(".gz")
     }
 
+    private fun isObviouslyBinaryMedia(name: String): Boolean {
+        val lower = name.lowercase(Locale.US)
+        return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+            lower.endsWith(".webp") || lower.endsWith(".wav") || lower.endsWith(".ogg") ||
+            lower.endsWith(".mp3") || lower.endsWith(".mp4") || lower.endsWith(".zip") ||
+            lower.endsWith(".apk") || lower.endsWith(".so") || lower.endsWith(".db") ||
+            lower.endsWith(".sqlite") || lower.endsWith(".log")
+    }
+
+    private fun looksLikeJsonOrGzip(bytes: ByteArray): Boolean {
+        if (bytes.size < 2) return false
+        if (GzipJsonCodec.isGzipped(bytes)) return true
+        var i = 0
+        // Skip optional UTF-8 BOM
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            i = 3
+        }
+        while (i < bytes.size && i < 64) {
+            val c = bytes[i].toInt().toChar()
+            if (!c.isWhitespace()) {
+                return c == '{' || c == '['
+            }
+            i++
+        }
+        return false
+    }
+
     private fun extractProfileNumber(folderName: String): Int {
         val match = PROFILE_REGEX.matchEntire(folderName) ?: return -1
         return match.groupValues.getOrNull(1)?.toIntOrNull() ?: -1
@@ -790,6 +862,7 @@ class SafSaveRepository(
     companion object {
         const val SCHEME_SHIZUKU = "shizuku"
         private const val MAX_EDITABLE_FILE_BYTES = 8 * 1024 * 1024 // 8 MB safety ceiling per save file
+        private const val MAX_SNIFF_FILE_BYTES = 2 * 1024 * 1024 // 2 MB ceiling for unknown-extension sniffing
         private val PROFILE_REGEX = Regex("^profile(\\d+)$", RegexOption.IGNORE_CASE)
 
         fun buildShizukuUri(absolutePath: String): String {

@@ -10,4 +10,6 @@ interface IH3vrFileService {
     boolean writeFileChunk(String path, in byte[] data, boolean append);
     boolean ensureParentDirs(String filePath);
     boolean makeWorldReadWrite(String filePath);
+    boolean isPackageRunning(String packageName);
+    boolean forceStopPackage(String packageName);
 }

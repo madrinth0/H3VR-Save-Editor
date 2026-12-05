@@ -326,7 +326,7 @@ class H3vrSaveCodecTest {
         val afterFreeplayObj = freeplayRes.updatedFiles.first().root as JsonNode.Obj
         val freeplayList = (afterFreeplayObj.entries["FreeplayLevels"] as JsonNode.Arr).items.map { (it as JsonNode.Str).value }
         assertTrue("facility_warehouses" in freeplayList)
-        assertTrue("facility_hubs" in freeplayList)
+        assertTrue("facility_habs" in freeplayList)
         assertTrue("facility_stilts" in freeplayList)
         assertTrue("facility_bridge" in freeplayList)
         assertEquals(6, freeplayList.size)
@@ -341,5 +341,209 @@ class H3vrSaveCodecTest {
         assertEquals("10", (afterUpgradesObj.entries["MetalCapacity"] as JsonNode.Num).raw)
         assertEquals("10", (afterUpgradesObj.entries["RecyclerEfficiency"] as JsonNode.Num).raw)
     }
+
+    @Test
+    fun realH3vr2SaveSchemaUnlocksStoresLevelsUpgradrRepairsSettingsAndProtectsRuntimeFiles() {
+        val economyJson = """{"Version":0,"Data":{"Money":999999,"Meat":500,"Metal":500,"Mustard":500}}"""
+        val experienceJson = """{"Version":0,"Data":{"Experience":999999}}"""
+        val flagsJson = """
+            {
+              "Version": 0,
+              "Data": {
+                "Flags": {
+                  "extref://footlong.base/FacilityFlag/DefaultCosmeticsGranted": 10,
+                  "extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Offices": 999999,
+                  "extref://footlong.base/FacilityFlag/BaseUpgrade/ExtractCapacity": 5,
+                  "extref://footlong.base/FacilityFlag/BaseUpgrade/StoreA": 10,
+                  "extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Hubs": 1
+                }
+              }
+            }
+        """.trimIndent()
+        val workOrdersJson = """
+            {
+              "Version": 0,
+              "Data": {
+                "ObjectiveProgress": {
+                  "extref://footlong.base/WorkOrderDefinition/wo_gatherSomeResources1_0": 999999
+                },
+                "ObjectiveProgressTarget": {
+                  "extref://footlong.base/WorkOrderDefinition/wo_gatherSomeResources1_0": 999999,
+                  "extref://footlong.base/WorkOrderProcTemplate/WOT_DataFashion_0": 1
+                },
+                "UnlockedWorkOrderGroups": {
+                  "extref://footlong.base/ID_Foremeat": 0,
+                  "extref://footlong.base/ID_CannedMeat": 0,
+                  "extref://footlong.base/ID_StarterMeat": 999999,
+                  "extref://footlong.base/ID_FashionMeat": 1
+                }
+              }
+            }
+        """.trimIndent()
+        val settingsJson = """
+            {
+              "Version": 0,
+              "Data": {
+                "Settings": {
+                  "smoothLocomotion": true,
+                  "teleportMode": 5,
+                  "turnMode": 2,
+                  "crouchToggle": true,
+                  "smoothMoveMode": 5,
+                  "sprintToggle": true,
+                  "seatedMode": true
+                }
+              }
+            }
+        """.trimIndent()
+        val inventoryJson = """
+            {
+              "Version": 0,
+              "Data": {
+                "InventoryPages": [
+                  {
+                    "gridSize": [12, 8],
+                    "items": [
+                      {
+                        "contents": {
+                          "Objects": [
+                            {
+                              "ItemDef": "extref://footlong.base/Modern1911",
+                              "Components": [
+                                {
+                                  "Id": "SelfLoadingFirearm",
+                                  "State": { "FCG": { "MaxReachedHammerPos": 10.0 } }
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val playStatsJson = """
+            {
+              "Version": 0,
+              "Data": {
+                "Kills": { "extref://footlong.base/WeenieBot_Meathack": 999999 },
+                "FacilityCampaignStats": { "DeployCount": 10 }
+              }
+            }
+        """.trimIndent()
+        val runHistoryJson = """
+            {
+              "Version": 0,
+              "Data": {
+                "Runs": [
+                  { "depthBiome": 10, "depthLevel": 999999, "died": true, "score": 999999 }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        fun makeFile(name: String, json: String): LoadedSaveFile {
+            val root = JsonAstCodec.parse(json)
+            return LoadedSaveFile(
+                relativePath = "footlong.base/$name",
+                displayName = name,
+                documentUriString = "shizuku:///test/$name",
+                root = root,
+                originalRoot = root,
+                isGzipped = true,
+                rawByteSize = json.length,
+                decodedTextSize = json.length,
+                originalPrettyPrinted = false
+            )
+        }
+
+        val files = listOf(
+            makeFile("Economy.json.gz", economyJson),
+            makeFile("Experience.json.gz", experienceJson),
+            makeFile("Flags.json.gz", flagsJson),
+            makeFile("WorkOrders.json.gz", workOrdersJson),
+            makeFile("Settings.json.gz", settingsJson),
+            makeFile("Inventory.json.gz", inventoryJson),
+            makeFile("PlayStats.json.gz", playStatsJson),
+            makeFile("FacilityRunHistory.json.gz", runHistoryJson)
+        )
+
+        val inspected = H3vrSaveInspector.inspect(files)
+
+        // 1. Verify exact Economy/Experience parsing & strict protection of Settings + Inventory/PlayStats/RunHistory
+        assertEquals(1, inspected.currencies.size)
+        assertEquals(3, inspected.resources.size)
+        assertEquals(1, inspected.progression.size)
+        assertEquals(1, inspected.protectedSettingsFileCount)
+        assertEquals(3, inspected.protectedRuntimeFileCount)
+        assertTrue(inspected.corruptedValueCount > 0)
+
+        // 2. Verify Settings.json.gz diagnostic catches teleportMode=5 and smoothMoveMode=5 even when turnMode=2!
+        val vrIssue = inspected.turningIssue
+        assertTrue(vrIssue != null)
+        assertEquals(2, vrIssue!!.invalidLocomotionFields.size)
+        assertEquals(3, vrIssue.suspiciousComfortFlags.size)
+
+        val afterRepair = com.example.data.codec.H3vrCatalog.repairVrTurning(
+            files = files,
+            diagnostic = vrIssue,
+            targetTurnMode = 1L,
+            resetComfortToggles = true
+        )
+        val repairedSettings = ((afterRepair.first { it.displayName == "Settings.json.gz" }.root as JsonNode.Obj)
+            .entries["Data"] as JsonNode.Obj).entries["Settings"] as JsonNode.Obj
+        assertEquals("1", (repairedSettings.entries["turnMode"] as JsonNode.Num).raw)
+        assertEquals("1", (repairedSettings.entries["teleportMode"] as JsonNode.Num).raw)
+        assertEquals("1", (repairedSettings.entries["smoothMoveMode"] as JsonNode.Num).raw)
+        assertEquals(false, (repairedSettings.entries["seatedMode"] as JsonNode.Bool).value)
+        assertEquals(false, (repairedSettings.entries["crouchToggle"] as JsonNode.Bool).value)
+        assertEquals(false, (repairedSettings.entries["sprintToggle"] as JsonNode.Bool).value)
+        assertEquals(null, H3vrSaveInspector.inspect(afterRepair).turningIssue)
+
+        // 3. Verify HUB Allies injector writes StoreA..StoreE in Flags.json.gz AND unlocks WorkOrderGroups!
+        val afterAllies = com.example.data.codec.H3vrCatalog.injectAllHubAllies(afterRepair)
+        val flagsAfterAllies = ((afterAllies.updatedFiles.first { it.displayName == "Flags.json.gz" }.root as JsonNode.Obj)
+            .entries["Data"] as JsonNode.Obj).entries["Flags"] as JsonNode.Obj
+        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreB"))
+        assertTrue(flagsAfterAllies.entries.containsKey("extref://footlong.base/FacilityFlag/BaseUpgrade/StoreE"))
+        val woGroups = ((afterAllies.updatedFiles.first { it.displayName == "WorkOrders.json.gz" }.root as JsonNode.Obj)
+            .entries["Data"] as JsonNode.Obj).entries["UnlockedWorkOrderGroups"] as JsonNode.Obj
+        assertEquals("1", (woGroups.entries["extref://footlong.base/ID_Foremeat"] as JsonNode.Num).raw)
+        assertEquals("1", (woGroups.entries["extref://footlong.base/ID_CannedMeat"] as JsonNode.Num).raw)
+        assertEquals("1", (woGroups.entries["extref://footlong.base/ID_StarterMeat"] as JsonNode.Num).raw)
+        assertEquals("1", (woGroups.entries["extref://footlong.base/ID_FashionMeat"] as JsonNode.Num).raw)
+
+        // 4. Verify Freeplay injector removes bogus LevelUnlock_Bunker_2_Hubs, normalizes Offices 999999->1, and injects Bunker 3/4/5/6!
+        val afterLevels = com.example.data.codec.H3vrCatalog.injectAllFreeplayLevels(afterAllies.updatedFiles)
+        val flagsAfterLevels = ((afterLevels.updatedFiles.first { it.displayName == "Flags.json.gz" }.root as JsonNode.Obj)
+            .entries["Data"] as JsonNode.Obj).entries["Flags"] as JsonNode.Obj
+        assertFalse(flagsAfterLevels.entries.containsKey("extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Hubs"))
+        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_2_Offices"] as JsonNode.Num).raw)
+        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_3_Warehouses"] as JsonNode.Num).raw)
+        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_4_Habs"] as JsonNode.Num).raw)
+        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_5_Stilts"] as JsonNode.Num).raw)
+        assertEquals("1", (flagsAfterLevels.entries["extref://footlong.base/FacilityFlag/LevelUnlock_Bunker_6_Bridge"] as JsonNode.Num).raw)
+
+        // 5. Verify UPGRADR injector maxes ExtractCapacity=10, InventoryCapacity=5, etc.
+        val afterUpgrades = com.example.data.codec.H3vrCatalog.injectAndMaxUpgradrUpgrades(afterLevels.updatedFiles)
+        val flagsAfterUpgrades = ((afterUpgrades.updatedFiles.first { it.displayName == "Flags.json.gz" }.root as JsonNode.Obj)
+            .entries["Data"] as JsonNode.Obj).entries["Flags"] as JsonNode.Obj
+        assertEquals("10", (flagsAfterUpgrades.entries["extref://footlong.base/FacilityFlag/BaseUpgrade/ExtractCapacity"] as JsonNode.Num).raw)
+        assertEquals("5", (flagsAfterUpgrades.entries["extref://footlong.base/FacilityFlag/BaseUpgrade/InventoryCapacity"] as JsonNode.Num).raw)
+
+        // 6. Verify Sanitizer cleans remaining 999999 WorkOrder targets, MaxReachedHammerPos=10.0, and RunHistory!
+        val afterSanitize = com.example.data.codec.H3vrCatalog.sanitizeCorruptedSaveValues(afterUpgrades.updatedFiles)
+        assertTrue(afterSanitize.cleanedCount > 0)
+        assertEquals(0, H3vrSaveInspector.inspect(afterSanitize.updatedFiles).corruptedValueCount)
+
+        // 7. Verify PlayStats.json.gz was NEVER mutated by any unlock or sanitizer!
+        val playStatsOriginal = files.first { it.displayName == "PlayStats.json.gz" }.root
+        val playStatsFinal = afterSanitize.updatedFiles.first { it.displayName == "PlayStats.json.gz" }.root
+        assertTrue(playStatsOriginal === playStatsFinal)
+    }
 }
+
 

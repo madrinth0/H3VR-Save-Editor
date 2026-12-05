@@ -307,7 +307,7 @@ fun resourceAccentColor(hint: String): Color {
     val lower = hint.lowercase(Locale.US)
     return when {
         lower.contains("meat") || lower.contains("bio") -> BioCrimson
-        lower.contains("mustard") || lower.contains("money") || lower.contains("cash") || lower.contains("atm") || lower.contains("gold") -> VendosAmber
+        lower.contains("mustard") || lower.contains("money") || lower.contains("cash") || lower.contains("atm") || lower.contains("gold") || lower.contains("squoin") -> VendosAmber
         lower.contains("metal") || lower.contains("steel") || lower.contains("electronic") || lower.contains("scrap") -> SteelCyan
         else -> VaultEmerald
     }
@@ -504,7 +504,9 @@ fun AddStringEntryDialog(
                 value = text,
                 onValueChange = { text = it },
                 label = { Text(placeholder) },
-                singleLine = true,
+                singleLine = false,
+                minLines = 2,
+                maxLines = 5,
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily),
                 modifier = Modifier.fillMaxWidth()
             )

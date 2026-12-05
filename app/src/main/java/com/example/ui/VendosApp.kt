@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.MilitaryTech
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Save
@@ -88,6 +89,7 @@ import com.example.ui.screens.BackupsScreen
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.EconomyScreen
 import com.example.ui.screens.InspectorScreen
+import com.example.ui.screens.ProgressScreen
 import com.example.ui.screens.UnlocksScreen
 import com.example.ui.theme.VendosAmber
 import com.example.ui.theme.VendosEditorTheme
@@ -190,6 +192,7 @@ fun VendosApp(
     val navItems = remember {
         listOf(
             NavItem(EditorTab.ECONOMY, R.string.nav_economy, Icons.Rounded.AccountBalanceWallet, "nav_economy"),
+            NavItem(EditorTab.PROGRESS, R.string.nav_progress, Icons.Rounded.MilitaryTech, "nav_progress"),
             NavItem(EditorTab.UNLOCKS, R.string.nav_unlocks, Icons.Rounded.Storefront, "nav_unlocks"),
             NavItem(EditorTab.INSPECTOR, R.string.nav_inspector, Icons.Rounded.Code, "nav_inspector"),
             NavItem(EditorTab.BACKUPS, R.string.nav_backups, Icons.Rounded.Backup, "nav_backups")
@@ -461,6 +464,26 @@ fun VendosApp(
                                             viewModel.updateNumericField(file, path, value, isInt)
                                         },
                                         onMaxCategory = { cat -> viewModel.maxAllInCategory(cat) },
+                                        onOpenInspector = { viewModel.selectTab(EditorTab.INSPECTOR) }
+                                    )
+
+                                    EditorTab.PROGRESS -> ProgressScreen(
+                                        inspected = state.inspected,
+                                        fileCount = state.loadedFiles.size,
+                                        onToggleBool = { file, path, unlocked ->
+                                            viewModel.toggleBoolField(file, path, unlocked)
+                                        },
+                                        onUpdateTier = { file, path, lvl ->
+                                            viewModel.updateTierField(file, path, lvl)
+                                        },
+                                        onAddStringEntries = { file, path, raw ->
+                                            viewModel.addMultipleStringListEntries(file, path, raw)
+                                        },
+                                        onRemoveStringEntry = { file, path, entry ->
+                                            viewModel.removeStringListEntry(file, path, entry)
+                                        },
+                                        onUnlockCategory = { cat -> viewModel.unlockAllInCategory(cat) },
+                                        onUnlockEverything = { viewModel.unlockEverythingInProfile() },
                                         onOpenInspector = { viewModel.selectTab(EditorTab.INSPECTOR) }
                                     )
 

@@ -256,7 +256,7 @@ fun UnlocksScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun UnlockFieldCard(
+internal fun UnlockFieldCard(
     item: DetectedUnlockField,
     queryLower: String,
     onToggleBool: (String, JsonPath, Boolean) -> Unit,
@@ -340,16 +340,16 @@ private fun UnlockFieldCard(
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilledTonalIconButton(
                             onClick = { onUpdateTier(item.fileRelativePath, item.jsonPath, item.level - 1) },
                             modifier = Modifier.size(48.dp)
                         ) {
-                            Icon(Icons.Rounded.Remove, contentDescription = "Decrease tier")
+                            Icon(Icons.Rounded.Remove, contentDescription = "Decrease level")
                         }
                         Text(
-                            text = "Tier ${item.level}",
+                            text = "Lv ${item.level}",
                             style = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMonoFamily),
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -357,7 +357,14 @@ private fun UnlockFieldCard(
                             onClick = { onUpdateTier(item.fileRelativePath, item.jsonPath, item.level + 1) },
                             modifier = Modifier.size(48.dp)
                         ) {
-                            Icon(Icons.Rounded.Add, contentDescription = "Increase tier")
+                            Icon(Icons.Rounded.Add, contentDescription = "Increase level")
+                        }
+                        FilledTonalButton(
+                            onClick = { onUpdateTier(item.fileRelativePath, item.jsonPath, maxOf(item.maxSuggested, item.level + 5L)) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp)
+                        ) {
+                            Text("Max")
                         }
                     }
                 }
@@ -428,7 +435,7 @@ private fun UnlockFieldCard(
                                             modifier = Modifier.size(16.dp)
                                         )
                                     },
-                                    modifier = Modifier.heightIn(min = 44.dp)
+                                    modifier = Modifier.heightIn(min = 48.dp)
                                 )
                             }
                         }

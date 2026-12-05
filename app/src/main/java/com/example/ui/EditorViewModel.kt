@@ -34,6 +34,7 @@ import java.nio.charset.StandardCharsets
 
 enum class EditorTab {
     ECONOMY,
+    PROGRESS,
     UNLOCKS,
     INSPECTOR,
     BACKUPS
@@ -54,9 +55,7 @@ data class EditorUiState(
     val activeProfile: ProfileDescriptor? = null,
     val loadedFiles: List<LoadedSaveFile> = emptyList(),
     val allEntries: List<RawProfileEntry> = emptyList(),
-    val inspected: InspectedProfileData = InspectedProfileData(
-        emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList()
-    ),
+    val inspected: InspectedProfileData = InspectedProfileData.EMPTY,
     val parseWarnings: List<String> = emptyList(),
     val activeTab: EditorTab = EditorTab.ECONOMY,
     val selectedInspectorFilePath: String? = null,
@@ -284,9 +283,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     activeProfile = null,
                     loadedFiles = emptyList(),
                     allEntries = emptyList(),
-                    inspected = InspectedProfileData(
-                        emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList()
-                    ),
+                    inspected = InspectedProfileData.EMPTY,
                     parseWarnings = emptyList(),
                     selectedInspectorFilePath = null,
                     errorMessage = null
@@ -384,13 +381,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addStringListEntry(fileRelativePath: String, jsonPath: JsonPath, newEntry: String) {
-        val trimmed = newEntry.trim()
-        if (trimmed.isEmpty()) return
+        addMultipleStringListEntries(fileRelativePath, jsonPath, newEntry)
+    }
+
+    fun addMultipleStringListEntries(fileRelativePath: String, jsonPath: JsonPath, rawInput: String) {
+        val entries = rawInput
+            .split('\n', ',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (entries.isEmpty()) return
         mutateFileNode(fileRelativePath) { root ->
             JsonAstCodec.updateAtPath(root, jsonPath) { node ->
                 val arr = node as? JsonNode.Arr ?: return@updateAtPath node
-                val exists = arr.items.any { (it as? JsonNode.Str)?.value == trimmed }
-                if (exists) arr else JsonNode.Arr(arr.items + JsonNode.Str(trimmed))
+                val existing = arr.items.mapNotNull { (it as? JsonNode.Str)?.value }.toMutableSet()
+                val appended = arr.items.toMutableList()
+                for (entry in entries) {
+                    if (existing.add(entry)) {
+                        appended.add(JsonNode.Str(entry))
+                    }
+                }
+                JsonNode.Arr(appended)
             }
         }
     }
@@ -406,14 +416,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun unlockAllInCategory(category: UnlockCategory) {
         val items: List<DetectedUnlockField> = when (category) {
+            UnlockCategory.FREEPLAY_LEVEL -> _uiState.value.inspected.freeplayLevels
+            UnlockCategory.UPGRADE -> _uiState.value.inspected.upgrades
+            UnlockCategory.PURCHASE -> _uiState.value.inspected.purchases
+            UnlockCategory.GAME_PROGRESS -> _uiState.value.inspected.gameProgress
             UnlockCategory.MERCHANT -> _uiState.value.inspected.merchants
             UnlockCategory.LOADOUT -> _uiState.value.inspected.loadouts
             UnlockCategory.SPAWNR_RECIPE -> _uiState.value.inspected.spawnrRecipes
+            UnlockCategory.OTHER_FLAG -> _uiState.value.inspected.otherFlags
         }
+        applyUnlockBatch(items, label = "category")
+    }
+
+    fun unlockEverythingInProfile() {
+        val ins = _uiState.value.inspected
+        val allItems = ins.freeplayLevels + ins.upgrades + ins.purchases +
+            ins.gameProgress + ins.merchants + ins.loadouts + ins.spawnrRecipes
+        applyUnlockBatch(allItems, label = "profile")
+    }
+
+    private fun applyUnlockBatch(items: List<DetectedUnlockField>, label: String) {
         val toggles = items.filterIsInstance<DetectedUnlockField.BoolToggle>()
         val tiers = items.filterIsInstance<DetectedUnlockField.TierLevel>()
         if (toggles.isEmpty() && tiers.isEmpty()) {
-            _uiState.update { it.copy(snackbarMessage = "No toggleable flags detected in this category.") }
+            _uiState.update { it.copy(snackbarMessage = "No toggleable flags or upgrade tiers detected in this $label.") }
             return
         }
 
@@ -431,7 +457,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             file.copy(root = nextRoot)
         }
-        commitLoadedFiles(updatedFiles, snackbar = "Unlocked ${toggles.size + tiers.size} item(s)")
+        commitLoadedFiles(updatedFiles, snackbar = "Unlocked & maxed ${toggles.size + tiers.size} item(s)")
     }
 
     fun updateJsonNode(fileRelativePath: String, jsonPath: JsonPath, newNode: JsonNode) {

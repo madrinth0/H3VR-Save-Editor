@@ -124,4 +124,74 @@ class H3vrSaveCodecTest {
         assertEquals(1, inspected.spawnrRecipes.size)
         assertEquals(listOf("Mag_9mm", "Med_Hotdog"), (inspected.spawnrRecipes.first() as DetectedUnlockField.StringList).entries)
     }
+
+    @Test
+    fun inspectorDetectsFreeplayUpgradesPurchasesAndGameProgress() {
+        val progressJson = """
+            {
+              "Squoins": 4200,
+              "FreeplayScenes": {
+                "IndoorRange": true,
+                "GrillhouseXL": false,
+                "ProvingGrounds": false
+              },
+              "UnlockedFreeplayMaps": ["Friendly45", "ArizonaRange"],
+              "FacilityUpgrades": {
+                "RecyclerEfficiency": 2,
+                "VaultStorageSlots": 3,
+                "BenchAutoLoader": false
+              },
+              "PurchasedItems": ["M1911_Modern", "Optic_Holo"],
+              "OwnedGear": {
+                "TacticalVestPurchased": false
+              },
+              "StoryProgress": {
+                "IntroTutorialCompleted": false,
+                "RangeCertificationCleared": false,
+                "CampaignChapter": 1
+              },
+              "MiscSecretSwitch": false
+            }
+        """.trimIndent()
+
+        val root = JsonAstCodec.parse(progressJson)
+        val file = LoadedSaveFile(
+            relativePath = "footlong.base/PlayerSave.json.gz",
+            displayName = "PlayerSave.json.gz",
+            documentUriString = "shizuku:///test/PlayerSave.json.gz",
+            root = root,
+            originalRoot = root,
+            isGzipped = true,
+            rawByteSize = 250,
+            decodedTextSize = progressJson.length,
+            originalPrettyPrinted = true
+        )
+
+        val inspected = H3vrSaveInspector.inspect(listOf(file))
+
+        // Squoins detected as currency
+        assertEquals(1, inspected.currencies.size)
+        assertEquals(4200.0, inspected.currencies.first().value, 0.01)
+
+        // Freeplay levels: 3 scene toggles + 1 string list
+        assertEquals(4, inspected.freeplayLevels.size)
+        assertEquals(3, inspected.freeplayLevels.count { it is DetectedUnlockField.BoolToggle })
+        assertEquals(1, inspected.freeplayLevels.count { it is DetectedUnlockField.StringList })
+
+        // Upgrades: 2 numeric tiers + 1 bool toggle
+        assertEquals(3, inspected.upgrades.size)
+        assertEquals(2, inspected.upgrades.count { it is DetectedUnlockField.TierLevel })
+        assertEquals(1, inspected.upgrades.count { it is DetectedUnlockField.BoolToggle })
+
+        // Purchases: 1 string list + 1 bool toggle
+        assertEquals(2, inspected.purchases.size)
+        assertTrue(inspected.purchases.any { it is DetectedUnlockField.StringList && it.entries == listOf("M1911_Modern", "Optic_Holo") })
+        assertTrue(inspected.purchases.any { it is DetectedUnlockField.BoolToggle && !it.unlocked })
+
+        // Game Progress: 2 bool toggles + 1 chapter tier + MiscSecretSwitch (file hint isGameProgress because "PlayerSave")
+        assertTrue(inspected.gameProgress.any { it is DetectedUnlockField.BoolToggle && it.label.contains("Tutorial") })
+        assertTrue(inspected.gameProgress.any { it is DetectedUnlockField.BoolToggle && it.label.contains("Certification") })
+        assertTrue(inspected.gameProgress.any { it is DetectedUnlockField.TierLevel && it.level == 1L })
+        assertTrue(inspected.totalProgressFields >= 12)
+    }
 }

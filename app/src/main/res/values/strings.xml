@@ -2,7 +2,8 @@
     <string name="app_name">VendOS Editor</string>
     <string name="app_tagline">Standalone H3VR2 Save Editor &amp; Raid Backup Vault</string>
     <string name="nav_economy">Economy</string>
-    <string name="nav_unlocks">HUB &amp; Unlocks</string>
+    <string name="nav_progress">Progress</string>
+    <string name="nav_unlocks">HUB</string>
     <string name="nav_inspector">Inspector</string>
     <string name="nav_backups">Backups</string>
     <string name="action_select_folder">Link SaveData Folder</string>
